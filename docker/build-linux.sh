@@ -2,9 +2,13 @@
 # Runs inside the Linux container.
 #   /src   the project (read only)
 #   /out   result
-# Builds with -Wall -Wextra -Werror, runs the unit tests, then runs the plugin
-# in a real libobs against the fake phone.
+# Builds with -Wall -Wextra -Werror, runs the unit tests, then runs the plugin in a real libobs.
+#   (no argument)   build, unit tests, composer test, headless test
+#   cost            the cost table only: it needs a PC that can draw 1920 x 1080 at 60 frames per second in software,
+#                   so it is not part of the normal build (./build.sh cost)
 set -euo pipefail
+
+what=${1:-all}
 
 work=$(mktemp -d /tmp/ntj-linux.XXXXXX)
 obs_version=$(pkg-config --modversion libobs 2>/dev/null || dpkg-query -W -f='${Version}' libobs-dev)
@@ -18,27 +22,36 @@ cmake -S /src -B "$work/build" -G Ninja \
 cmake --build "$work/build" -j2
 cmake --install "$work/build" --strip
 
-echo "== unit tests"
-timeout 120 "$work/build/unit_tests"
+if [ "$what" = all ]; then
+  echo "== unit tests"
+  timeout 120 "$work/build/unit_tests"
 
-echo "== integration test against the fake phone, in a real libobs"
-port=18080
-python3 -I /src/tests/fake_phone.py --port "$port" > "$work/phone.log" 2>&1 &
-phone_pid=$!
-trap 'kill $phone_pid 2>/dev/null || true' EXIT
-sleep 1
-timeout 300 xvfb-run -a -s "-screen 0 1280x720x24" \
-  "$work/build/headless_test" \
-  /out/linux/ntj-obs-vertical/bin/64bit/ntj-obs-vertical.so \
-  /out/linux/ntj-obs-vertical/data \
-  "$port"
+  echo "== unit tests of the NTJ Doctor's section"
+  timeout 120 "$work/build/doctor_unit_tests"
 
-echo "== SRT test: OBS's real Media Source and a real stream"
-timeout 180 xvfb-run -a -s "-screen 0 1280x720x24" \
-  "$work/build/srt_test" \
-  /out/linux/ntj-obs-vertical/bin/64bit/ntj-obs-vertical.so \
-  /out/linux/ntj-obs-vertical/data \
-  "$port" \
-  /usr/lib/x86_64-linux-gnu/obs-plugins/obs-ffmpeg.so \
-  /usr/share/obs/obs-plugins/obs-ffmpeg
+  if [ -x "$work/build/compose_test" ]; then
+    echo "== composer test"
+    timeout 300 xvfb-run -a -s "-screen 0 1280x720x24" "$work/build/compose_test" "$work/scratch-compose"
+  fi
+
+  echo "== headless test: the plugin in a real libobs, local RTMP receivers, ffprobe"
+  mkdir -p "$work/scratch"
+  timeout 900 xvfb-run -a -s "-screen 0 1280x720x24" \
+    "$work/build/headless_test" \
+    /out/linux/ntj-obs-vertical/bin/64bit/ntj-obs-vertical.so \
+    /out/linux/ntj-obs-vertical/data \
+    "$work/scratch"
+
+fi
+
+if [ "$what" = cost ]; then
+  # What it costs, with a 1920 x 1080 program at 60 frames per second (the numbers go into the README)
+  echo "== headless test: the cost table"
+  rm -rf "$work/scratch"; mkdir -p "$work/scratch"
+  timeout 1500 xvfb-run -a -s "-screen 0 1920x1080x24" \
+    "$work/build/headless_test" \
+    /out/linux/ntj-obs-vertical/bin/64bit/ntj-obs-vertical.so \
+    /out/linux/ntj-obs-vertical/data \
+    "$work/scratch" cpu
+fi
 rm -rf "$work"

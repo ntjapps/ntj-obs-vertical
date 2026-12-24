@@ -2,9 +2,11 @@
 # Linux tests and Windows build, both in capped Docker containers.
 # Nothing is installed on this machine. Result: dist/
 #
-#   ./build.sh            everything
+#   ./build.sh            everything (not the cost table)
 #   ./build.sh linux      Linux build, unit tests, integration test
 #   ./build.sh windows    Windows x64 DLL and installer; the installer is tried in Wine
+#   ./build.sh cost       the table of processor cost: needs a PC that can draw 1920 x 1080 at 60 fps in
+#                         software, so it is never part of the normal build
 #
 # Needs Docker and network access (Ubuntu packages, OBS release files from GitHub).
 set -euo pipefail
@@ -45,19 +47,22 @@ prepare() { # image script
 
 mkdir -p "$root/dist" "$root/.cache"
 
-if [ "$what" = all ] || [ "$what" = linux ]; then
+if [ "$what" = all ] || [ "$what" = linux ] || [ "$what" = cost ]; then
   prepare "$linux_image" prepare-linux.sh
   need_room
   rm -rf "$root/dist/linux"
-  docker run --rm "${caps[@]}" \
+  step=all
+  [ "$what" = cost ] && step=cost
+  # NTJ_CPU_ROWS=threads ./build.sh cost: only x264 with 1 and 2 threads (NTJ_CPU_MAIN=WxHxFPS changes the program)
+  docker run --rm "${caps[@]}" -e NTJ_CPU_ROWS -e NTJ_CPU_MAIN -e NTJ_CPU_REPEAT \
     -v "$root:/src:ro" -v "$root/dist:/out" \
-    "$linux_image" bash /src/docker/build-linux.sh
+    "$linux_image" bash /src/docker/build-linux.sh "$step"
 fi
 
 if [ "$what" = all ] || [ "$what" = windows ]; then
   prepare "$windows_image" prepare-windows.sh
   need_room
-  rm -rf "$root/dist/windows" "$root"/dist/*-installer.exe
+  rm -rf "$root/dist/windows" "$root/dist/windows-loadtest" "$root"/dist/*-installer.exe
   docker run --rm "${caps[@]}" \
     -v "$root:/src:ro" -v "$root/.cache:/cache" -v "$root/dist:/out" \
     "$windows_image" bash /src/docker/build-windows.sh

@@ -12,13 +12,40 @@ option(NTJ_BUILD_HEADLESS_TEST "Build the headless libobs test (Linux)" OFF)
 # For a cross build: the libobs headers and an import library for obs.dll.
 set(NTJ_OBS_INCLUDE_DIR "" CACHE PATH "Directory with obs-module.h")
 set(NTJ_OBS_IMPORT_LIB "" CACHE FILEPATH "Import library for obs.dll")
+set(NTJ_FRONTEND_INCLUDE_DIR "" CACHE PATH "Directory with obs-frontend-api.h")
+set(NTJ_FRONTEND_IMPORT_LIB "" CACHE FILEPATH "Import library for obs-frontend-api.dll")
 
 find_package(Threads REQUIRED)
 
-add_library(ntj_vertical_core STATIC src/decision.cpp src/http.cpp src/poller.cpp)
+# The NTJ Doctor (src/doctor, see docs/doctor.md). It is copied unchanged into the other NTJ plugins.
+# doctor_core has no libobs calls; doctor_obs (below) is the part that talks to libobs.
+add_library(doctor_core STATIC
+  src/doctor/json.cpp
+  src/doctor/text.cpp
+  src/doctor/section.cpp
+  src/doctor/owner.cpp
+  src/doctor/encoders.cpp
+  src/doctor/estimate.cpp
+  src/doctor/verdict.cpp
+  src/doctor/measure_plan.cpp
+  src/doctor/measure_store.cpp
+  src/doctor/view.cpp
+  src/doctor/sysinfo.cpp)
+target_include_directories(doctor_core PUBLIC src)
+target_compile_options(doctor_core PRIVATE -Wall -Wextra)
+if(NOT WIN32)
+  # Each plugin has its own copy of the doctor; none may be taken for another one's.
+  target_compile_options(doctor_core PRIVATE -fvisibility=hidden)
+endif()
+target_link_libraries(doctor_core PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(doctor_core PUBLIC advapi32)
+endif()
+
+add_library(ntj_vertical_core STATIC src/logic.cpp src/layout.cpp src/doctor_section.cpp)
 target_include_directories(ntj_vertical_core PUBLIC src)
 target_compile_options(ntj_vertical_core PRIVATE -Wall -Wextra)
-target_link_libraries(ntj_vertical_core PUBLIC Threads::Threads)
+target_link_libraries(ntj_vertical_core PUBLIC Threads::Threads doctor_core)
 if(WIN32)
   target_link_libraries(ntj_vertical_core PUBLIC ws2_32)
 endif()
@@ -29,6 +56,10 @@ if(NTJ_BUILD_TESTS)
   target_compile_options(unit_tests PRIVATE -Wall -Wextra)
   target_link_libraries(unit_tests PRIVATE ntj_vertical_core)
   add_test(NAME unit_tests COMMAND unit_tests)
+  add_executable(doctor_unit_tests tests/doctor_unit_tests.cpp)
+  target_compile_options(doctor_unit_tests PRIVATE -Wall -Wextra)
+  target_link_libraries(doctor_unit_tests PRIVATE ntj_vertical_core)
+  add_test(NAME doctor_unit_tests COMMAND doctor_unit_tests)
 endif()
 
 if(NTJ_BUILD_PLUGIN OR NTJ_BUILD_HEADLESS_TEST)
@@ -40,9 +71,28 @@ if(NTJ_BUILD_PLUGIN OR NTJ_BUILD_HEADLESS_TEST)
       INTERFACE_INCLUDE_DIRECTORIES "${NTJ_OBS_INCLUDE_DIR}")
   else()
     find_package(libobs REQUIRED)
+    find_package(obs-frontend-api REQUIRED)
+    add_library(obs_core INTERFACE)
+    target_link_libraries(obs_core INTERFACE OBS::libobs)
     add_library(obs_for_plugin INTERFACE)
-    target_link_libraries(obs_for_plugin INTERFACE OBS::libobs)
+    target_link_libraries(obs_for_plugin INTERFACE obs_core OBS::obs-frontend-api)
   endif()
+  if(NTJ_OBS_INCLUDE_DIR AND NTJ_OBS_IMPORT_LIB)
+    add_library(obs_frontend_for_plugin SHARED IMPORTED)
+    set_target_properties(obs_frontend_for_plugin PROPERTIES
+      IMPORTED_LOCATION "${NTJ_FRONTEND_IMPORT_LIB}"
+      IMPORTED_IMPLIB "${NTJ_FRONTEND_IMPORT_LIB}"
+      INTERFACE_INCLUDE_DIRECTORIES "${NTJ_FRONTEND_INCLUDE_DIR}")
+    target_link_libraries(obs_for_plugin INTERFACE obs_frontend_for_plugin)
+  endif()
+
+  add_library(doctor_obs STATIC src/doctor/collect.cpp src/doctor/measure.cpp src/doctor/doctor.cpp)
+  target_compile_options(doctor_obs PRIVATE -Wall -Wextra)
+  if(NOT WIN32)
+    target_compile_options(doctor_obs PRIVATE -fvisibility=hidden)
+  endif()
+  # The frontend comes with obs_for_plugin: the plugin links OBS's, the tests link a stand-in.
+  target_link_libraries(doctor_obs PUBLIC doctor_core obs_for_plugin)
 endif()
 
 if(NTJ_BUILD_PLUGIN)
@@ -50,13 +100,14 @@ if(NTJ_BUILD_PLUGIN)
 
   add_library(ntj-obs-vertical MODULE
     src/plugin-main.cpp
-    src/mcam-source.cpp
-    src/phone_client.cpp
-    src/status_json.cpp)
+    src/settings.cpp
+    src/session.cpp
+    src/compose.cpp
+    src/doctor_provider.cpp)
   set_target_properties(ntj-obs-vertical PROPERTIES PREFIX "")
   target_include_directories(ntj-obs-vertical PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_compile_options(ntj-obs-vertical PRIVATE -Wall -Wextra)
-  target_link_libraries(ntj-obs-vertical PRIVATE ntj_vertical_core obs_for_plugin)
+  target_link_libraries(ntj-obs-vertical PRIVATE ntj_vertical_core doctor_obs obs_for_plugin)
 
   if(WIN32)
     target_link_options(ntj-obs-vertical PRIVATE
@@ -77,15 +128,32 @@ if(NTJ_BUILD_PLUGIN)
     LIBRARY DESTINATION ${NTJ_BINARY_DIR}
     RUNTIME DESTINATION ${NTJ_BINARY_DIR})
   install(DIRECTORY data/ DESTINATION ntj-obs-vertical/data)
+  install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION ntj-obs-vertical)
 endif()
 
 if(NTJ_BUILD_HEADLESS_TEST)
+  find_library(X11_LIBRARY X11 REQUIRED)
+
+  # The frontend of OBS is not there without its window. This library has the soname of the real one and
+  # answers the calls that the plugin makes; the tests load it first.
+  add_library(fake_frontend SHARED tests/fake_frontend.cpp tests/doctor_frontend_extra.cpp)
+  set_target_properties(fake_frontend PROPERTIES OUTPUT_NAME obs-frontend-api VERSION 0 SOVERSION 0
+    BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}")
+  target_include_directories(fake_frontend PRIVATE tests)
+  target_link_libraries(fake_frontend PRIVATE obs_core)
+
+  add_library(obs_bench STATIC tests/obs_bench.cpp)
+  target_include_directories(obs_bench PUBLIC tests)
+  target_link_libraries(obs_bench PUBLIC obs_core ${X11_LIBRARY} Threads::Threads)
+
   add_executable(headless_test tests/headless_test.cpp)
   target_compile_options(headless_test PRIVATE -Wall -Wextra)
-  find_library(X11_LIBRARY X11 REQUIRED)
-  target_link_libraries(headless_test PRIVATE ntj_vertical_core obs_for_plugin ${X11_LIBRARY})
+  target_link_libraries(headless_test PRIVATE ntj_vertical_core obs_bench fake_frontend obs_core ${X11_LIBRARY} ${CMAKE_DL_LIBS})
 
-  add_executable(srt_test tests/srt_test.cpp)
-  target_compile_options(srt_test PRIVATE -Wall -Wextra)
-  target_link_libraries(srt_test PRIVATE ntj_vertical_core obs_for_plugin ${X11_LIBRARY})
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/compose_test.cpp)
+    add_executable(compose_test tests/compose_test.cpp src/compose.cpp)
+    target_include_directories(compose_test PRIVATE src tests)
+    target_compile_options(compose_test PRIVATE -Wall -Wextra)
+    target_link_libraries(compose_test PRIVATE ntj_vertical_core obs_bench obs_core ${X11_LIBRARY})
+  endif()
 endif()

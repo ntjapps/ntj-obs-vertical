@@ -31,9 +31,9 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "${NAME} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "This adds the source $\"NTJ Vertical Phone$\" to OBS Studio. It shows the camera of a phone with the app NTJ Vertical and follows the protocol chosen on the phone.$\r$\n$\r$\nFor NDI, OBS also needs the plugin DistroAV and the NDI runtime. WebRTC and SRT need nothing else.$\r$\n$\r$\nClose OBS Studio before you go on."
+!define MUI_WELCOMEPAGE_TEXT "This adds the menu entries $\"NTJ Vertical settings$\" and $\"NTJ Vertical start / stop$\" to the Tools menu of OBS Studio. They make a vertical picture from the program and send it to several destinations.$\r$\n$\r$\nClose OBS Studio before you go on."
 !define MUI_FINISHPAGE_TITLE "Installed"
-!define MUI_FINISHPAGE_TEXT "Start OBS Studio, add the source $\"NTJ Vertical Phone$\" and type the address shown on the phone.$\r$\n$\r$\nWhen Windows asks, allow OBS Studio on private networks. SRT needs it."
+!define MUI_FINISHPAGE_TEXT "Start OBS Studio and open Tools, NTJ Vertical settings. Add a destination, switch it on and press Start."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -78,13 +78,10 @@ FunctionEnd
 
 Section
   !insertmacro DeletePlugin "$INSTDIR\${MODULE}.dll"
-  ; The folder layout of OBS 32 and older, used by the first zip of this plugin.
-  !insertmacro DeletePlugin "$INSTDIR\bin\64bit\${MODULE}.dll"
-  RMDir "$INSTDIR\bin\64bit"
-  RMDir "$INSTDIR\bin"
-
   SetOutPath "$INSTDIR"
   File "${FILES}/${MODULE}.dll"
+  File "${FILES}/LICENSE"
+  File "${FILES}/THIRD_PARTY_NOTICES.md"
   SetOutPath "$INSTDIR\data\locale"
   File "${FILES}/data/locale/en-US.ini"
   SetOutPath "$INSTDIR"
@@ -112,6 +109,8 @@ FunctionEnd
 Section "Uninstall"
   !insertmacro DeletePlugin "$INSTDIR\${MODULE}.dll"
   Delete "$INSTDIR\data\locale\en-US.ini"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\uninstall.exe"
   ; Only empty folders: RMDir without /r leaves anything that is not ours.
   RMDir "$INSTDIR\data\locale"
