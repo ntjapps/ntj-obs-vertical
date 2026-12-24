@@ -1,8 +1,8 @@
 # ntj-obs-vertical
 
-An OBS Studio plugin that makes a vertical picture (9:16) next to the normal one and streams both to several destinations at once. It is built to cost as little as possible: internal use, closed source, OBS 33 on Windows.
+An OBS Studio plugin that makes a vertical picture (9:16) next to the normal one and streams both to several destinations at once. It is built to cost as little as possible: free and open source (GPL-2.0-or-later, see [LICENSE](LICENSE)), OBS 33 on Windows.
 
-**State: in development.** The design is in `docs/design.md`.
+**State: in development. There is no finished release yet; the working code follows here soon.** The design is in `docs/design.md`.
 
 ## What it does
 
