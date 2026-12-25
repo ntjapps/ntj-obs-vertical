@@ -648,6 +648,14 @@ static void test_panel_running()
 	CHECK_STR(row_of(p, 1), "Church page|Waits for OBS's stream|Normal picture|2");
 	f.dest[0].state = DestState::Waiting;
 	CHECK_STR(panel_state(f).headline, "Waiting");
+
+	// OBS's stream ended while the session stays: nothing connects any more
+	f = two_destinations(Mode::Running, DestState::Stopping, DestState::Stopped);
+	CHECK_STR(panel_state(f).headline, "Stopping");
+	CHECK(panel_state(f).level == NTJ_BUSY);
+	f.dest[0].state = DestState::Stopped;
+	CHECK_STR(panel_state(f).headline, "Not sending");
+	CHECK(panel_state(f).level == NTJ_NEUTRAL && panel_state(f).can_stop == 1);
 	f.dest[0].state = DestState::Reconnecting;
 	p = panel_state(f);
 	CHECK_STR(p.headline, "Reconnecting");

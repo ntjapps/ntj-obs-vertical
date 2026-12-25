@@ -465,7 +465,7 @@ ntj_panel_state panel_state(const PanelFacts &f)
 	out.can_start = s.mode == Mode::Idle;
 	out.can_stop = running || s.mode == Mode::Starting;
 
-	int live = 0, connecting = 0, waiting = 0, reconnecting = 0, warn = 0, bad = 0;
+	int live = 0, connecting = 0, waiting = 0, stopping = 0, reconnecting = 0, warn = 0, bad = 0;
 	for (int i = 0; i < kMaxDestinations; i++) {
 		const DestLabel &label = f.label[i];
 		const DestInfo &d = f.dest[i];
@@ -522,6 +522,7 @@ ntj_panel_state panel_state(const PanelFacts &f)
 		case DestState::Stopping:
 			state = "Stopping";
 			row.level = NTJ_BUSY;
+			stopping++;
 			break;
 		case DestState::Stopped:
 			state = "Stopped";
@@ -566,8 +567,10 @@ ntj_panel_state panel_state(const PanelFacts &f)
 			headline = reconnecting ? "Reconnecting" : "Not live";
 			level = NTJ_WARN;
 		} else {
-			headline = !connecting && waiting ? "Waiting" : "Connecting";
-			level = NTJ_BUSY;
+			// Without any of these, OBS's own stream ended and the normal destinations ended with it.
+			const bool busy = connecting || waiting || stopping;
+			headline = connecting ? "Connecting" : waiting ? "Waiting" : stopping ? "Stopping" : "Not sending";
+			level = busy ? NTJ_BUSY : NTJ_NEUTRAL;
 		}
 		if (s.vertical) {
 			char buf[64];
