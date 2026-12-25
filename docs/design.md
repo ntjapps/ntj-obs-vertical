@@ -16,6 +16,8 @@ with x264 and OBS.
 | Vertical live, scenes ending in `[V]` (setting, off by default) | the sources of that scene are drawn once more every frame, and OBS reads the canvas and its main picture back every frame (the main one is read back anyway while OBS's own stream uses x264). Not measured with a graphics card |
 | Each further destination | network and its send buffer only. Never another encoder |
 | Destinations of the normal picture | network only: they share the encoders of OBS's own stream |
+| Side panel hidden or never opened | a widget in memory; no timer, nothing per frame |
+| Side panel visible | one read of the state a second, with no libobs call |
 
 Rules that follow from it:
 
@@ -236,7 +238,7 @@ A control thread of ours (one per session, named `ntj-vert-ctl`) does what must 
 
 ## Settings
 
-OBS plugins that draw their own windows need Qt built with Microsoft's compiler. This one needs none: the Tools menu
+OBS plugins that draw their own windows need Qt built with Microsoft's compiler. The plugin DLL needs none: the Tools menu
 entries come from OBS's C interface, and `obs_frontend_open_source_properties` shows the properties of a private
 source as the settings window. That source draws nothing (its update runs on the thread of the window, not on the
 graphics thread; a second private source draws the canvas path). So the window has **no live preview**.
@@ -269,6 +271,22 @@ graphics thread; a second private source draws the canvas path). So the window h
 - The NTJ Doctor (`src/doctor/`, a copy of the one in ntj-obs-mcam) only reads the session: `session_doctor_view()` takes
   its small locks normally and `g_ctl` with try_lock only, so a start or a stop in progress never makes the window wait.
   It costs nothing while its window is closed.
+
+## The side panel
+
+- A second DLL, `<plugin>-panel.dll`, built with MSVC against the Qt that OBS is built with. The plugin (mingw-w64)
+  loads it from its own folder and speaks to it through plain C: fixed-size structs, a version number, three exports
+  (`src/dock/ntj_panel_api.h`). No C++ type, no exception and no memory to be freed crosses that line. Without the DLL, or
+  with one that does not fit, the plugin works as before and says so in the log.
+- The dock is added with `obs_frontend_add_dock_by_id` (the id never changes, OBS stores the place under it) and removed
+  first of all when OBS exits. The panel DLL is never unloaded.
+- The panel asks, the plugin never pushes. Reading takes only small locks with try_lock and never `g_ctl`, so a start or
+  a stop in progress cannot make the window wait; a read that fails is simply tried again.
+- Start, Stop and Settings are the calls of the Tools menu and the settings window.
+- Texts are cut to the fixed fields, and keys, addresses and paths are taken out before they reach the panel.
+- `src/dock/` is shared with ntj-obs-capture.
+- The label for the codec is `obs_encoder_get_codec` of the encoder that the output of the destination has, asked once when the output is made, and given to the panel only while the destination is live. H.265 is green, H.264 blue, everything else grey, and the name is always written.
+- New fields go to the end of `ntj_panel_state`. The panel says how much room it has and the plugin how much it filled, so a panel and a plugin of different age still work together (`hand_over` in `src/dock/panel_text.cpp`).
 
 ## Not in the first version
 

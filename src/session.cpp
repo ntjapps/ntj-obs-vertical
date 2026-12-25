@@ -13,7 +13,6 @@ extern "C" void os_set_thread_name(const char *name);
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -21,18 +20,8 @@ extern "C" void os_set_thread_name(const char *name);
 #include <mutex>
 #include <thread>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
 #include "doctor_section.hpp"
+#include "platform/threads.hpp"
 #include "plugin.hpp"
 
 namespace ntjv {
@@ -95,42 +84,14 @@ int64_t now_ns()
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
 
-// Lowers or restores the priority of this thread. Only threads that do pure computing are ever lowered, and
-// never while they hold a lock that one of OBS's threads waits for.
-void set_this_thread_low(bool low)
-{
-#ifdef _WIN32
-	SetThreadPriority(GetCurrentThread(), low ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
-#else
-	// raising again needs rights that a normal user does not have; then the thread simply stays low
-	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), low ? 5 : 0);
-#endif
-}
+// Only threads that do pure computing are ever lowered, and never while they hold a lock that one of OBS's threads waits for.
+using ntj::platform::set_this_thread_low;
 void lower_this_thread()
 {
 	set_this_thread_low(true);
 }
 
-// A thread of OBS that has given us a signal, to find out later whether it has ended.
-class SignalThread {
-#ifdef _WIN32
-	DWORD id = GetCurrentThreadId();
-	std::shared_ptr<void> handle{OpenThread(SYNCHRONIZE, FALSE, id), [](HANDLE h) {
-					     if (h)
-						     CloseHandle(h);
-				     }};
-
-public:
-	bool is_this_thread() const { return id == GetCurrentThreadId(); }
-	bool ended() const { return handle && WaitForSingleObject(handle.get(), 0) == WAIT_OBJECT_0; }
-#else
-	pid_t id = (pid_t)syscall(SYS_gettid);
-
-public:
-	bool is_this_thread() const { return id == (pid_t)syscall(SYS_gettid); }
-	bool ended() const { return syscall(SYS_tgkill, getpid(), id, 0) != 0 && errno == ESRCH; } // signal 0: only asks
-#endif
-};
+using SignalThread = ntj::platform::ThreadWatch; // a thread of OBS that has given us a signal
 
 // When it is safe to stop, start again or release an output. OBS connects on a thread of its own that DETACHES ITSELF at its
 // end, while every stop and release during a connect JOINS it (rtmp-stream.c in OBS 32 and 33: rtmp_stream_stop and
@@ -1025,6 +986,11 @@ bool Session::make_output(Dest &d, std::string &err)
 		obs_output_set_audio_encoder(d.output, main_aenc, 0);
 		if (main_delay)
 			obs_output_set_delay(d.output, main_delay, 0);
+	}
+	{
+		const char *codec = obs_encoder_get_codec(d.cfg.vertical ? venc : main_venc);
+		std::lock_guard<std::mutex> lk(g_st);
+		g_dest[d.index].codec = codec ? codec : "";
 	}
 	signal_handler_t *sh = obs_output_get_signal_handler(d.output);
 	signal_handler_connect(sh, "starting", sig_starting, &d);
@@ -2619,6 +2585,29 @@ std::string session_dest_text(int index)
 	return dest_state_text(g_dest[index]);
 }
 
+bool session_panel_state(ntj_panel_state &out)
+{
+	// never g_ctl: a start holds it while it opens encoders
+	PanelFacts f;
+	{
+		std::unique_lock<std::mutex> lk(g_st, std::try_to_lock);
+		if (!lk.owns_lock())
+			return false;
+		f.session = g_info;
+		for (int i = 0; i < kMaxDestinations; i++)
+			f.dest[i] = g_dest[i];
+		f.stills = g_stills_text;
+	}
+	if (!picture_try_labels(f.label, f.secrets))
+		return false;
+	// as session_stills_text: what the running session found, else the check of the chosen files
+	if ((f.session.mode != Mode::Running || f.stills.empty()) && !picture_try_stills_check(f.stills))
+		return false;
+	f.save_failed = picture_save_failed();
+	out = panel_state(f);
+	return true;
+}
+
 std::string session_stills_text()
 {
 	std::string text;
@@ -2729,6 +2718,14 @@ extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_shed(in
 	std::lock_guard<std::mutex> c(ntjv::g_ctl);
 	if (ntjv::g_session)
 		ntjv::g_session->shed = on != 0;
+}
+extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_lock(int which, int on)
+{
+	std::mutex &mx = which == 0 ? ntjv::g_ctl : ntjv::g_st;
+	if (on)
+		mx.lock();
+	else
+		mx.unlock();
 }
 extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_load(int state)
 {

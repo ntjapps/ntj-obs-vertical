@@ -16,7 +16,10 @@ run() { timeout 60 wine "$@"; }
 installed_version() { (run reg query "$ours" /reg:64 /v DisplayVersion 2>/dev/null || true) | tr -d '\r' | awk '/DisplayVersion/ {print $3}'; }
 pretend_obs() { run reg add "$obs" /reg:32 /v DisplayVersion /d "$1" /f >/dev/null; }
 files() { (cd "$plugin" && find . -type f | LC_ALL=C sort | tr '\n' ' '); }
-all='./LICENSE ./THIRD_PARTY_NOTICES.md ./data/locale/en-US.ini ./ntj-obs-vertical.dll ./uninstall.exe '
+built=/out/windows/ntj-obs-vertical
+panel=
+[ ! -f "$built/ntj-obs-vertical-panel.dll" ] || panel='./ntj-obs-vertical-panel.dll '
+all="./LICENSE ./THIRD_PARTY_NOTICES.md ./data/locale/en-US.ini $panel./ntj-obs-vertical.dll ./uninstall.exe "
 
 timeout 120 wineboot -i >/tmp/wineboot.log 2>&1 || { code=$?; cat /tmp/wineboot.log; fail "Wine does not start (exit code $code, 124 is the time limit)"; }
 
@@ -29,6 +32,17 @@ if [ -d /out/windows-loadtest ]; then
     echo "SKIPPED: Wine cannot load obs.dll itself, so the plugin was not tried"
   elif [ "$code" -ne 0 ]; then
     fail "the plugin DLL does not load (exit code $code)"
+  fi
+  if [ -n "$panel" ]; then
+    echo "== the side panel loads with OBS's Qt"
+    cd /tmp/lt
+    code=0; timeout 120 wine loadtest.exe --panel Qt6Core.dll Qt6Gui.dll Qt6Widgets.dll ntj-obs-vertical-panel.dll || code=$?
+    cd /
+    if [ "$code" -eq 10 ]; then
+      echo "SKIPPED: Wine cannot load Qt itself, so the panel was not tried (the Windows machine does that)"
+    elif [ "$code" -ne 0 ]; then
+      fail "the panel DLL does not load (exit code $code)"
+    fi
   fi
 else
   echo "SKIPPED: no files for the load test"
@@ -44,12 +58,21 @@ echo "== installs"
 pretend_obs 33.0.3
 run "$setup" /S || fail "exit code $?"
 [ "$(files)" = "$all" ] || fail "files are $(files)"
-cmp "$plugin/ntj-obs-vertical.dll" /out/windows/ntj-obs-vertical/ntj-obs-vertical.dll
+cmp "$plugin/ntj-obs-vertical.dll" "$built/ntj-obs-vertical.dll"
+[ -z "$panel" ] || cmp "$plugin/ntj-obs-vertical-panel.dll" "$built/ntj-obs-vertical-panel.dll"
 [ "ntj-obs-vertical-$(installed_version)-windows-x64-installer.exe" = "$(basename "$setup")" ] || fail "version is '$(installed_version)'"
 
 echo "== installs again over itself"
 run "$setup" /S || fail "exit code $?"
 [ "$(files)" = "$all" ] || fail "files are $(files)"
+
+if [ -n "$panel" ]; then
+  echo "== updates an install that has no side panel yet"
+  rm "$plugin/ntj-obs-vertical-panel.dll"
+  run "$setup" /S || fail "exit code $?"
+  [ "$(files)" = "$all" ] || fail "files are $(files)"
+  cmp "$plugin/ntj-obs-vertical-panel.dll" "$built/ntj-obs-vertical-panel.dll"
+fi
 
 echo "== stops while OBS uses the plugin"
 # Windows does not delete a program file that is running, just like a loaded DLL. So a program takes its place.
@@ -66,7 +89,7 @@ code=0; run "$setup" /S || code=$?
 cmp "$plugin/ntj-obs-vertical.dll" "$WINEPREFIX/drive_c/windows/system32/ping.exe" || fail "the file in use was changed"
 wait "$holder" || true
 run "$setup" /S || fail "exit code $?"
-cmp "$plugin/ntj-obs-vertical.dll" /out/windows/ntj-obs-vertical/ntj-obs-vertical.dll
+cmp "$plugin/ntj-obs-vertical.dll" "$built/ntj-obs-vertical.dll"
 
 echo "== removes its own files only"
 echo mine > "$plugin/notes.txt"

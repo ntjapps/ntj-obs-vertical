@@ -634,11 +634,16 @@ obs_properties_t *pic_properties(void *data)
 
 	obs_properties_t *adv = obs_properties_create();
 	add_list(adv, "encoder", "Encoder",
+#ifdef __APPLE__
+		 // OBS for macOS has none of the other three. Apple's own encoder is not used yet: nobody has tried it here.
+		 {{"Automatic (x264)", "auto"}, {"Software (x264)", "x264"}});
+#else
 		 {{"Automatic (a hardware encoder when there is one)", "auto"},
 		  {"Software (x264)", "x264"},
 		  {"NVIDIA NVENC (only with [V] scenes)", "nvenc"},
 		  {"AMD AMF", "amf"},
 		  {"Intel Quick Sync", "qsv"}});
+#endif
 	add_list(adv, "preset", "x264 preset", {{"superfast", "superfast"}, {"ultrafast", "ultrafast"}, {"veryfast", "veryfast"}});
 	obs_properties_add_int(adv, "threads", "x264 threads (1: it runs below normal priority; more threads run at normal priority)", 1, 8, 1);
 	obs_properties_add_bool(adv, "use_vscenes",
@@ -756,6 +761,36 @@ std::string picture_stills_check()
 {
 	std::lock_guard<std::mutex> lk(g_check_mx);
 	return g_still_check;
+}
+
+bool picture_try_labels(DestLabel (&labels)[kMaxDestinations], std::vector<std::string> &secrets)
+{
+	std::unique_lock<std::mutex> lk(g_cfg_mx, std::try_to_lock);
+	if (!lk.owns_lock())
+		return false;
+	for (int i = 0; i < kMaxDestinations; i++) {
+		const DestConfig &d = g_cfg.dests[i];
+		labels[i].enabled = d.enabled;
+		labels[i].vertical = d.vertical;
+		labels[i].type = d.type;
+		labels[i].name = d.name;
+		add_secrets(secrets, d.server, d.key);
+	}
+	return true;
+}
+
+bool picture_try_stills_check(std::string &text)
+{
+	std::unique_lock<std::mutex> lk(g_check_mx, std::try_to_lock);
+	if (!lk.owns_lock())
+		return false;
+	text = g_still_check;
+	return true;
+}
+
+bool picture_save_failed()
+{
+	return g_pic && g_pic->save_failed;
 }
 
 void picture_refresh_stills_check()
@@ -950,3 +985,15 @@ void picture_open_settings()
 }
 
 } // namespace ntjv
+
+#ifndef _WIN32
+// Only for the tests: holds (on) or lets go of a lock of the settings, to show that the side panel does not wait for it.
+extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_lock_settings(int which, int on)
+{
+	std::mutex &mx = which == 0 ? ntjv::g_cfg_mx : ntjv::g_check_mx;
+	if (on)
+		mx.lock();
+	else
+		mx.unlock();
+}
+#endif

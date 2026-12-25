@@ -60,6 +60,11 @@ int fake_frontend_opened_properties(char *name, int size);
 obs_source_t *fake_frontend_opened_source(void);
 void fake_frontend_release_source(void);
 void fake_frontend_set_reset_video(void (*fn)(void));
+void fake_frontend_set_dock_log(void (*fn)(const char *));
+void fake_frontend_use_dock_id(const char *id);
+int fake_frontend_dock_count(void);
+void *fake_frontend_dock(int index, char *text, int size);
+int fake_frontend_dock_errors(void);
 }
 
 struct NtjVerticalDebug {
@@ -998,17 +1003,199 @@ static void on_segv(int)
 	_exit(139);
 }
 
+// ------------------------------------------------------------------ the side panel
+
+static std::mutex g_dock_mx;
+static std::string g_dock_calls; // "create add_dock detach remove_dock "
+static void dock_call(const char *what)
+{
+	std::lock_guard<std::mutex> lk(g_dock_mx);
+	g_dock_calls += std::string(what) + " ";
+}
+static std::string dock_calls()
+{
+	std::lock_guard<std::mutex> lk(g_dock_mx);
+	return g_dock_calls;
+}
+static const ntj_panel_host *g_host = nullptr;
+
+// Every text of a state in one, to look for what must not be in it.
+static std::string texts_of(const ntj_panel_state &s)
+{
+	std::string all = std::string(s.headline) + "\n" + s.summary + "\n" + s.warning + "\n" + s.note;
+	for (uint32_t i = 0; i < s.row_count && i < NTJ_PANEL_ROWS; i++)
+		all += std::string("\n") + s.rows[i].name + "|" + s.rows[i].state + "|" + s.rows[i].detail + "|" + s.codecs[i].name;
+	return all;
+}
+static std::string g_seen; // the texts of every state that was read
+
+// As the panel does: a state that is busy just now (a thread of OBS writes it) is asked for again.
+static ntj_panel_state panel_read_now()
+{
+	ntj_panel_state s = {};
+	int32_t r = 0;
+	for (int i = 0; i < 100 && r != 1; i++) {
+		if (i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		s = ntj_panel_state();
+		s.size = sizeof(s);
+		r = g_host->read(g_host->ctx, &s);
+	}
+	CHECK(r == 1, "the panel got no state");
+	if (r == 1)
+		g_seen += texts_of(s) + "\n";
+	return s;
+}
+
+// read() while another thread holds a lock: it has to come back at once, with or without a state.
+static void read_while_locked(void (*lock)(int, int), int which, int32_t want, const char *name)
+{
+	lock(which, 1);
+	std::atomic<bool> done{false};
+	std::atomic<int> got{-1};
+	std::atomic<long> us{0};
+	std::thread other([&] {
+		ntj_panel_state s = {};
+		s.size = sizeof(s);
+		const auto t0 = std::chrono::steady_clock::now();
+		got = g_host->read(g_host->ctx, &s);
+		us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+		done = true;
+	});
+	const bool came_back = wait_until([&] { return done.load(); }, 2000);
+	lock(which, 0);
+	other.join();
+	CHECK(came_back, "read() waits for %s", name);
+	CHECK(got == want, "read() gave %d with %s held", got.load(), name);
+	CHECK(us < 5000, "read() took %ld us with %s held", us.load(), name);
+}
+
+static void test_panel(const std::string &plugin_handle_path)
+{
+	void *handle = dlopen(plugin_handle_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+	auto lock = (void (*)(int, int))dlsym(handle, "ntj_vertical_test_lock");
+	auto lock_settings = (void (*)(int, int))dlsym(handle, "ntj_vertical_test_lock_settings");
+	CHECK(lock && lock_settings, "no lock hooks in the plugin");
+	if (!lock || !lock_settings || !g_host || !g_host->read)
+		return;
+	const std::string key = "panelkey-not-real-0001";
+
+	step("the panel is in the Docks menu");
+	char dock[128] = "";
+	CHECK(fake_frontend_dock_count() == 1);
+	CHECK(fake_frontend_dock(0, dock, sizeof(dock)) != nullptr);
+	CHECK(std::string(dock) == "ntj-obs-vertical-panel|NTJ Vertical", "dock '%s'", dock);
+	CHECK(dock_calls() == "create add_dock ", "calls '%s'", dock_calls().c_str());
+	CHECK(log_contains("side panel added"));
+
+	step("the panel lists the destinations of the profile before anybody opens the settings");
+	fake_frontend_fire(OBS_FRONTEND_EVENT_FINISHED_LOADING);
+	ntj_panel_state s = panel_read_now();
+	CHECK(std::string(s.headline) == "Not sending" && s.level == NTJ_NEUTRAL, "%s", s.headline);
+	CHECK(s.can_start == 1 && s.can_stop == 0);
+	CHECK(s.row_count == 1 && std::string(s.rows[0].name) == "Panel test" && std::string(s.rows[0].state) == "Ready",
+	      "%s", texts_of(s).c_str());
+
+	step("start and stop from the panel");
+	{
+		SilentServer silent(g_port);
+		CHECK(silent.ok());
+		g_host->start(g_host->ctx);
+		s = panel_read_now();
+		CHECK(std::string(s.headline) == "Connecting" && s.level == NTJ_BUSY, "%s", texts_of(s).c_str());
+		CHECK(s.can_start == 0 && s.can_stop == 1);
+		CHECK(std::string(s.summary).find("1080x1920") == 0, "%s", s.summary);
+		CHECK(s.row_count == 1 && std::string(s.rows[0].state) == "Connecting", "%s", texts_of(s).c_str());
+		CHECK(s.codecs[0].kind == NTJ_CODEC_NONE, "a codec before anything is sent: %s", texts_of(s).c_str());
+		g_host->stop(g_host->ctx);
+		s = panel_read_now();
+		CHECK(std::string(s.headline) == "Stopping" && s.can_start == 0 && s.can_stop == 0, "%s", texts_of(s).c_str());
+		silent.close();
+		CHECK(wait_until(
+			      [] {
+				      ntj_panel_state now = panel_read_now();
+				      return std::string(now.headline) == "Not sending" && now.can_start == 1;
+			      },
+			      20000),
+		      "it does not come to an end");
+		sleep_s(0.5); // the thread of the stop has said so just before it ends
+	}
+
+	step("open the settings, and start with nothing switched on");
+	const int before = fake_frontend_opened_properties(nullptr, 0);
+	g_host->open_settings(g_host->ctx);
+	CHECK(fake_frontend_opened_properties(nullptr, 0) == before + 1);
+	g_picture = fake_frontend_opened_source();
+	CHECK(g_picture != nullptr);
+	if (!g_picture)
+		return;
+	step("the codec of what is really sent, only while it is sent");
+	{
+		next_port(); // the one of the silent server above may still be closing
+		std::string err;
+		auto r = bench::Receiver::start(next_port(), g_dir + "/panel-codec.mkv", err);
+		CHECK(r != nullptr, "%s", err.c_str());
+		if (!r)
+			return;
+		clear_dests();
+		set_dest(1, true, r->url(), "bench");
+		g_host->start(g_host->ctx);
+		CHECK(wait_until([] { return std::string(panel_read_now().rows[0].state) == "Live"; }, 25000), "%s",
+		      texts_of(panel_read_now()).c_str());
+		s = panel_read_now();
+		CHECK(s.codecs[0].kind == NTJ_CODEC_H264 && std::string(s.codecs[0].name) == "H.264", "%s", texts_of(s).c_str());
+		CHECK(s.codecs[1].kind == NTJ_CODEC_NONE);
+		sleep_s(2);
+		g_host->stop(g_host->ctx);
+		CHECK(wait_until(
+			      [] {
+				      const ntj_panel_state now = panel_read_now();
+				      return std::string(now.headline) == "Not sending" && now.can_start == 1;
+			      },
+			      20000));
+		CHECK(panel_read_now().codecs[0].kind == NTJ_CODEC_NONE);
+		sleep_s(0.5);
+	}
+	clear_dests();
+	g_host->start(g_host->ctx);
+	s = panel_read_now();
+	CHECK(s.level == NTJ_BAD && std::string(s.warning) == "No destination is switched on", "%s", texts_of(s).c_str());
+	CHECK(s.row_count == 0 && s.can_start == 1);
+
+	step("no key, server or folder in anything that the panel was given");
+	for (const std::string &secret : {key, std::string("rtmp://"), std::string("127.0.0.1"), g_dir})
+		CHECK(g_seen.find(secret) == std::string::npos, "'%s' is in:\n%s", secret.c_str(), g_seen.c_str());
+	CHECK(!log_contains(key));
+
+	step("reading never waits for a lock");
+	read_while_locked(lock, 0, 1, "the control lock"); // held by a start: it is not needed at all
+	read_while_locked(lock, 1, 0, "the lock of the state");
+	read_while_locked(lock_settings, 0, 0, "the lock of the settings");
+	read_while_locked(lock_settings, 1, 0, "the lock of the check of the stills");
+	panel_read_now();
+
+	step("OBS exits: the panel goes first");
+	g_picture = nullptr;
+	fake_frontend_release_source();
+	fake_frontend_fire(OBS_FRONTEND_EVENT_EXIT);
+	CHECK(dock_calls() == "create add_dock detach remove_dock ", "calls '%s'", dock_calls().c_str());
+	CHECK(fake_frontend_dock_count() == 0 && fake_frontend_dock_errors() == 0);
+}
+
 int main(int argc, char **argv)
 {
 	signal(SIGSEGV, on_segv);
 	setvbuf(stdout, nullptr, _IOLBF, 0); // after a crash the lines before it are there, also in a pipe
 	if (argc != 4 && argc != 5) {
-		std::printf("usage: headless_test <plugin.so> <plugin data dir> <scratch dir> [cpu|minimal|bare|canvas]\n");
+		std::printf("usage: headless_test <plugin.so> <plugin data dir> <scratch dir> "
+			    "[cpu|minimal|bare|canvas|panel|panel-bad|panel-used]\n");
 		return 2;
 	}
 	const std::string mode = argc == 5 ? argv[4] : "";
 	const bool cpu_mode = mode == "cpu", minimal = mode == "minimal";
-	const std::string plugin = argv[1], plugin_data = argv[2];
+	const bool panel_mode = mode.rfind("panel", 0) == 0;
+	std::string plugin = argv[1];
+	const std::string plugin_data = argv[2];
 	g_dir = argv[3];
 	if (std::system(("mkdir -p " + g_dir + "/profile1 " + g_dir + "/profile2").c_str()) != 0)
 		return 2;
@@ -1131,6 +1318,38 @@ int main(int argc, char **argv)
 		finish();
 	}
 
+	if (panel_mode) { // a copy of the plugin with the stand-in for the panel next to it
+		const char *stub = std::getenv("NTJ_STUB_PANEL");
+		const std::string copy = g_dir + "/with-panel/ntj-obs-vertical.so",
+				  panel = g_dir + "/with-panel/ntj-obs-vertical-panel.so";
+		CHECK(stub && std::system(("mkdir -p '" + g_dir + "/with-panel' && cp '" + plugin + "' '" + copy + "' && cp '" +
+					   (stub ? stub : "") + "' '" + panel + "'")
+						  .c_str()) == 0,
+		      "NTJ_STUB_PANEL");
+		plugin = copy;
+		void *lib = dlopen(panel.c_str(), RTLD_NOW);
+		CHECK(lib != nullptr, "the stand-in panel does not load");
+		if (!lib)
+			return 1;
+		((void (*)(void (*)(const char *)))dlsym(lib, "stub_set_log"))(dock_call);
+		g_host = ((const ntj_panel_host *(*)(void))dlsym(lib, "stub_host"))();
+		fake_frontend_set_dock_log(dock_call);
+		if (mode == "panel-bad")
+			setenv("NTJ_STUB_ABI", "99", 1);
+		if (mode == "panel-used")
+			fake_frontend_use_dock_id("ntj-obs-vertical-panel");
+		// one destination is already in the profile: the panel has to list it
+		FILE *f = std::fopen((g_dir + "/profile1/ntj-vertical.json").c_str(), "wb");
+		CHECK(f != nullptr);
+		if (f) {
+			std::fprintf(f,
+				     "{\"dest1_enabled\": true, \"dest1_type\": \"other\", \"dest1_name\": \"Panel test\", "
+				     "\"dest1_server\": \"rtmp://127.0.0.1:%d/live\", \"dest1_key\": \"panelkey-not-real-0001\"}",
+				     g_port);
+			std::fclose(f);
+		}
+	}
+
 	int base_threads = thread_count();
 	step("load the plugin");
 	e = bench::load_plugin(plugin.c_str(), plugin_data.c_str());
@@ -1154,6 +1373,30 @@ int main(int argc, char **argv)
 		      std::string(fake_frontend_menu_name(1)) == "NTJ Vertical start / stop",
 	      "menu has %d items", fake_frontend_menu_count());
 	CHECK(fake_frontend_event_callbacks() == 1);
+
+	if (panel_mode) {
+		if (mode == "panel") {
+			test_panel(plugin);
+			exited = true;
+		} else {
+			step("a panel that does not fit, or an id that is taken: the plugin works without the panel");
+			CHECK(fake_frontend_dock_count() == 0);
+			CHECK(log_contains("side panel not loaded"));
+			CHECK(dock_calls() == (mode == "panel-used" ? "create detach " : ""), "calls '%s'", dock_calls().c_str());
+			fake_frontend_fire(OBS_FRONTEND_EVENT_FINISHED_LOADING);
+			fake_frontend_menu(0);
+			g_picture = fake_frontend_opened_source();
+			CHECK(g_picture && idle(), "status");
+			g_picture = nullptr;
+			fake_frontend_release_source();
+			fake_frontend_fire(OBS_FRONTEND_EVENT_EXIT);
+			exited = true;
+			CHECK(fake_frontend_dock_errors() == 0);
+			CHECK(dock_calls().find("remove_dock") == std::string::npos);
+		}
+		finish();
+	}
+	CHECK(fake_frontend_dock_count() == 0 && log_contains("side panel not installed"), "a dock without a panel file");
 
 	step("loaded and idle: nothing exists");
 	{
