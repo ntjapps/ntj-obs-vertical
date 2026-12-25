@@ -721,7 +721,12 @@ bool still_stamp(const std::string &path, int64_t &mtime, int64_t &size)
 	struct stat st;
 	if (stat(path.c_str(), &st) != 0)
 		return false;
-	mtime = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#ifdef __APPLE__
+	const timespec &t = st.st_mtimespec;
+#else
+	const timespec &t = st.st_mtim;
+#endif
+	mtime = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
 	size = (int64_t)st.st_size;
 	return true;
 #endif

@@ -4,7 +4,7 @@
 #   /out   result
 # Builds with -Wall -Wextra -Werror, runs the unit tests and the tests of the side panel, then runs the plugin in a
 # real libobs, also with a stand-in for the side panel.
-#   (no argument)   build, unit tests, composer test, headless test
+#   (no argument)   build, unit tests, composer test, headless test, then the packages (packaging/linux/package.sh)
 #   cost            the cost table only: it needs a PC that can draw 1920 x 1080 at 60 frames per second in software,
 #                   so it is not part of the normal build (./build.sh cost)
 set -euo pipefail
@@ -38,6 +38,9 @@ if [ "$what" = all ]; then
   echo "== unit tests"
   timeout 120 "$work/build/unit_tests"
 
+  echo "== unit tests of what each system does in its own way"
+  timeout 120 "$work/build/platform_test"
+
   echo "== unit tests of the NTJ Doctor's section"
   timeout 120 "$work/build/doctor_unit_tests"
 
@@ -63,6 +66,8 @@ if [ "$what" = all ]; then
       "$work/scratch-$mode" "$mode"
   done
 
+  echo "== packages"
+  bash /src/packaging/linux/package.sh /out/linux "$work/panel/ntj-obs-vertical-panel.so" /out
 fi
 
 if [ "$what" = cost ]; then

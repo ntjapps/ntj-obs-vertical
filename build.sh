@@ -3,7 +3,7 @@
 # Nothing is installed on this machine. Result: dist/
 #
 #   ./build.sh            everything (not the cost table)
-#   ./build.sh linux      Linux build, unit tests, integration test
+#   ./build.sh linux      Linux build, unit tests, integration test, the .deb and the .tar.gz
 #   ./build.sh windows    Windows x64 DLL and installer; the installer is tried in Wine. The side panel is built on a
 #                         Windows machine (src/dock/panel/build-panel.ps1) and taken from dist/panel/;
 #                         NTJ_WITHOUT_PANEL=1 makes an installer without it
@@ -52,7 +52,7 @@ mkdir -p "$root/dist" "$root/.cache"
 if [ "$what" = all ] || [ "$what" = linux ] || [ "$what" = cost ]; then
   prepare "$linux_image" prepare-linux.sh
   need_room
-  rm -rf "$root/dist/linux"
+  rm -rf "$root/dist/linux" "$root"/dist/*-linux-x86_64.*
   step=all
   [ "$what" = cost ] && step=cost
   # NTJ_CPU_ROWS=threads ./build.sh cost: only x264 with 1 and 2 threads (NTJ_CPU_MAIN=WxHxFPS changes the program)
