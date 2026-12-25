@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <poll.h>
 #include <string>
@@ -31,6 +32,7 @@
 #include <vector>
 
 #include <obs.h>
+#include <obs-avc.h>
 #include <obs-frontend-api.h>
 #include <util/base.h>
 #include <util/bmem.h>
@@ -114,8 +116,11 @@ static void step(const char *s)
 // The RTMP output of OBS connects on a thread that detaches itself at its end, and a stop of the output joins that thread. Both at
 // once is a use of freed memory in the C library, which crashes only now and then. These two stand before those of the C library
 // for the whole process and count every such case, so that a test does not depend on the crash.
-static std::atomic<pthread_t> g_joined_now[64];
-static std::atomic<int> g_joins{0}, g_detached_in_join{0};
+// Threads are told apart by the number that the kernel gives them, not by their pthread_t: as soon as a join is done, before
+// this code gets to run again, the next thread can have the same pthread_t. OBS does exactly that in every connect (it joins one helper
+// thread and detaches another), so with several connects at once such a thread was taken for one that is still being joined.
+static std::atomic<int> g_joined_now[64];
+static std::atomic<int> g_joins{0}, g_self_detached{0}, g_detached_in_join{0};
 template <typename F> static F libc_function(const char *name)
 {
 	return reinterpret_cast<F>(dlsym(RTLD_NEXT, name));
@@ -123,10 +128,11 @@ template <typename F> static F libc_function(const char *name)
 extern "C" int pthread_join(pthread_t t, void **result)
 {
 	static const auto real = libc_function<int (*)(pthread_t, void **)>("pthread_join");
-	std::atomic<pthread_t> *slot = nullptr;
+	std::atomic<int> *slot = nullptr;
+	const int id = pthread_gettid_np(t); // -1: it has ended already and cannot detach itself any more
 	for (auto &j : g_joined_now) {
-		pthread_t none = 0;
-		if (j.compare_exchange_strong(none, t)) {
+		int none = 0;
+		if (id > 0 && j.compare_exchange_strong(none, id)) {
 			slot = &j;
 			break;
 		}
@@ -140,11 +146,63 @@ extern "C" int pthread_join(pthread_t t, void **result)
 extern "C" int pthread_detach(pthread_t t) noexcept
 {
 	static const auto real = libc_function<int (*)(pthread_t) noexcept>("pthread_detach");
+	if (pthread_equal(t, pthread_self()))
+		g_self_detached++;
+	const int id = pthread_gettid_np(t);
 	for (auto &j : g_joined_now) {
-		if (j == t)
+		if (id > 0 && j == id) {
 			g_detached_in_join++;
+			char name[32] = "";
+			pthread_getname_np(t, name, sizeof(name));
+			std::printf("    the thread '%s' is detached while it is being joined\n", name);
+		}
 	}
 	return real(t);
+}
+
+// ------------------------------------------------------------------ packets that OBS loses
+//
+// When a server goes away and bytes of it are still waiting to be read, the RTMP output of OBS (32.1, 33.0.3) fails to read them and gives
+// up without releasing the packet that it was about to send (send_packet in rtmp-stream.c): one packet per broken line, now and then.
+// The last check must not take it for a leak of the plugin, nor hide one behind it. So these three stand before those of libobs and
+// note which packets the RTMP output has taken and not given back. Only calls out of obs-outputs.so count.
+static std::mutex g_packets_mx;
+static std::map<void *, long> g_rtmp_packets; // the data of a packet, and how often the RTMP outputs hold it
+static std::atomic<long> g_rtmp_read_failed{0};
+static bool from_rtmp_output(void *caller)
+{
+	Dl_info i = {};
+	return dladdr(caller, &i) && i.dli_fname && std::strstr(i.dli_fname, "/obs-outputs.so");
+}
+static void packet_taken(void *caller, const struct encoder_packet *p)
+{
+	if (!p->data || !from_rtmp_output(caller))
+		return;
+	std::lock_guard<std::mutex> lk(g_packets_mx);
+	g_rtmp_packets[p->data]++;
+}
+extern "C" void obs_parse_avc_packet(struct encoder_packet *out, const struct encoder_packet *src)
+{
+	static const auto real = libc_function<decltype(&obs_parse_avc_packet)>("obs_parse_avc_packet");
+	real(out, src);
+	packet_taken(__builtin_return_address(0), out);
+}
+extern "C" void obs_encoder_packet_ref(struct encoder_packet *dst, struct encoder_packet *src)
+{
+	static const auto real = libc_function<decltype(&obs_encoder_packet_ref)>("obs_encoder_packet_ref");
+	real(dst, src);
+	packet_taken(__builtin_return_address(0), dst);
+}
+extern "C" void obs_encoder_packet_release(struct encoder_packet *p)
+{
+	static const auto real = libc_function<decltype(&obs_encoder_packet_release)>("obs_encoder_packet_release");
+	if (p && p->data && from_rtmp_output(__builtin_return_address(0))) {
+		std::lock_guard<std::mutex> lk(g_packets_mx);
+		auto i = g_rtmp_packets.find(p->data);
+		if (i != g_rtmp_packets.end() && --i->second == 0)
+			g_rtmp_packets.erase(i);
+	}
+	real(p);
 }
 
 // ------------------------------------------------------------------ log
@@ -159,6 +217,8 @@ static void log_handler(int level, const char *fmt, va_list args, void *)
 		std::lock_guard<std::mutex> lk(g_log_mx);
 		g_log.push_back(buf);
 	}
+	if (std::strstr(buf, "RTMP_ReadPacket error"))
+		g_rtmp_read_failed++;
 	if (level <= LOG_WARNING || std::strstr(buf, "ntj-obs-vertical") || std::strstr(buf, "fps_num"))
 		std::printf("    [obs] %s\n", buf);
 }
@@ -1037,7 +1097,19 @@ int main(int argc, char **argv)
 		std::fflush(stdout);
 		CHECK(g_detached_in_join == 0, "%d threads of OBS detached themselves while they were joined", g_detached_in_join.load());
 		long leaks = bnum_allocs();
-		CHECK(leaks == 0, "libobs reports %ld allocations that were not freed", leaks);
+		// the packets that the RTMP output of OBS has lost: one for each line on which reading failed, and held by nobody else
+		long lost = 0;
+		for (const auto &[data, held] : g_rtmp_packets) {
+			lost += held;
+			const long references = ((const long *)data)[-1]; // libobs keeps the count in front of the data
+			CHECK(references == held, "a packet that OBS has lost %ld times still has %ld references", held, references);
+		}
+		if (lost)
+			std::printf("    OBS lost %ld packets on lines that broke (%ld allocations)\n", lost, (long)g_rtmp_packets.size());
+		CHECK(lost == g_rtmp_read_failed, "OBS did not give back %ld packets, but reading failed on %ld lines", lost,
+		      g_rtmp_read_failed.load());
+		leaks -= (long)g_rtmp_packets.size();
+		CHECK(leaks == 0, "libobs reports %ld allocations that were not freed, besides the packets that OBS has lost", leaks);
 		std::printf("%d checks passed, %d failed\n", g_pass, g_fail);
 		std::fflush(stdout);
 		_exit(g_fail ? 1 : 0); // two builds of libsrt are in the process (obs-outputs, ffmpeg); their exit handlers clash
@@ -2315,9 +2387,11 @@ int main(int argc, char **argv)
 	step("a stop inside a connect attempt: OBS's connect thread is not joined while it detaches itself");
 	{
 		CHECK(g_joins > 0, "the join of the C library is not watched: this step tests nothing");
+		const int in_join_before = g_detached_in_join;
 		for (int round = 0; round < 3; round++) { // a crash needs several threads that end together, so all 8 destinations
 			SilentServer silent;
 			CHECK(silent.ok());
+			const int self_before = g_self_detached;
 			clear_dests();
 			for (int i = 1; i <= 8; i++)
 				set_dest(i, true, silent.url(), "bench" + std::to_string(i));
@@ -2331,13 +2405,16 @@ int main(int argc, char **argv)
 			const double took = seconds_of([] { wait_until([] { return idle(); }, 40000); });
 			std::printf("    the stop ended %.2f s after the server had gone\n", took);
 			CHECK(idle() && took < 5, "%.2f s, status '%s'", took, status().c_str());
-			CHECK(g_detached_in_join == 0, "round %d: %d threads detached themselves while they were joined", round + 1,
-			      g_detached_in_join.load());
+			CHECK(g_self_detached - self_before >= 8, "round %d: only %d connect threads were seen to detach themselves: this step tests nothing",
+			      round + 1, g_self_detached - self_before);
+			CHECK(g_detached_in_join == in_join_before, "round %d: %d threads detached themselves while they were joined", round + 1,
+			      g_detached_in_join - in_join_before);
 		}
 		nothing_left("after the stops inside a connect");
 	}
 
 	step("the same inside an attempt to connect again, in the pause before it, and in the moment of the first connect");
+	const int in_join_before = g_detached_in_join, self_before = g_self_detached;
 	for (const bool inside : {false, true}) {
 		std::string err;
 		const int port = next_port();
@@ -2374,7 +2451,10 @@ int main(int argc, char **argv)
 		CHECK(wait_until([] { return idle(); }, 15000), "round %d: status '%s'", round + 1, status().c_str());
 		r1->stop();
 	}
-	CHECK(g_detached_in_join == 0, "%d threads detached themselves while they were joined", g_detached_in_join.load());
+	// two first connects, one line that connects again, and the six above
+	CHECK(g_self_detached - self_before >= 9, "only %d connect threads were seen to detach themselves: this step tests nothing",
+	      g_self_detached - self_before);
+	CHECK(g_detached_in_join == in_join_before, "%d threads detached themselves while they were joined", g_detached_in_join - in_join_before);
 	nothing_left("after the stops around a connect");
 
 	step("a profile change right after Stop: a destination that is saying goodbye does not wait for pictures that no longer come");

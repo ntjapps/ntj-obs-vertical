@@ -229,6 +229,10 @@ A control thread of ours (one per session, named `ntj-vert-ctl`) does what must 
   ours**: libobs frees the video and unloads the module right after, and it has no call that ends a connect attempt. On a
   change of the profile it waits 5 s at most (see above), and when a new profile is made it does not wait. When OBS's stream ends during such a connect and the connect
   succeeds after that, libobs (32 and 33) can keep about 200 bytes for ever (its list of paired encoders); harmless.
+- **OBS loses a packet when a line breaks.** When a server goes away while bytes of it are still waiting to be read, the RTMP output of OBS
+  (`send_packet` in `rtmp-stream.c`, the same in OBS 32.1 and 33.0.3) gives up without releasing the packet that it was about to
+  send: the memory of one picture or piece of sound per broken line, until OBS closes. It happens now and then, to every RTMP output of OBS,
+  and a plugin cannot release it. The headless test counts exactly these packets, so it still finds every other allocation that was not freed.
 
 ## Settings
 
