@@ -87,7 +87,7 @@ There can also be a **test build** on the [Actions](../../actions) page: workflo
 **Ubuntu**
 
 1. Close OBS.
-2. Open a terminal in the folder of the download and run `sudo apt install ./ntj-obs-vertical-<version>-linux-x86_64.deb`.
+2. Open a terminal in the folder of the download and run `sudo apt install ./ntj-obs-vertical-<version>-linux-x86_64.deb`. Over an earlier build, add `--reinstall` ([Update](#update)).
 3. Start OBS.
 
 Without `sudo`, for your user only: unpack the `.tar.gz` into OBS's own folder for plugins instead.
@@ -119,7 +119,7 @@ The Tools menu of OBS now has **"NTJ Vertical settings"** and **"NTJ Vertical st
 
 ### Update
 
-Close OBS and install the newer file in the same way over the old one. With the `.tar.gz`, delete the old folder first. Your settings and keys stay.
+Close OBS and install the newer file in the same way over the old one. On Ubuntu, use `sudo apt install --reinstall ./ntj-obs-vertical-<version>-linux-x86_64.deb`: without `--reinstall`, apt can keep the old files without an error when both have the same version number, such as a test build and the release. With the `.tar.gz`, delete the old folder first. Your settings and keys stay.
 
 A server address with an `@` anywhere in it is refused now, because OBS writes the address to its log. Put that part into the key field.
 
