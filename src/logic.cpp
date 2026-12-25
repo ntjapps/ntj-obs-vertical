@@ -221,10 +221,11 @@ std::string check_server(const std::string &server)
 		return "The server must start with rtmp:// or rtmps://";
 	if (server.find('#') != std::string::npos)
 		return "The server address has a # part: put the key into the key field";
+	// no server of OBS's own list has one; OBS would write a user name, a password or a key in the address to its log
+	if (server.find('@') != std::string::npos)
+		return "The server address has an @ (a user name, a password or a key): put the key into the key field";
 	size_t end = server.find_first_of("/?#", scheme);
 	std::string authority = server.substr(scheme, end == std::string::npos ? std::string::npos : end - scheme);
-	if (authority.find('@') != std::string::npos)
-		return "The server address has a user name or password part (@): put the key into the key field";
 	std::string host = authority;
 	if (!host.empty() && host[0] == '[') { // IPv6 literal
 		size_t close = host.find(']');
@@ -410,7 +411,7 @@ std::string session_text(const SessionInfo &s)
 	case Mode::Starting:
 		return "Starting";
 	case Mode::Stopping:
-		return "Stopping";
+		return s.stop_note.empty() ? "Stopping" : "Stopping. " + s.stop_note;
 	case Mode::Running:
 		break;
 	}

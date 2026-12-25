@@ -153,6 +153,48 @@ static std::string settings_path()
 	return p;
 }
 
+// With the C runtime of this DLL: on Windows a FILE of obs.dll must not be used here (docs/design.md).
+static std::FILE *open_to_write(const std::string &path)
+{
+#ifdef _WIN32
+	wchar_t *w = nullptr;
+	if (os_utf8_to_wcs_ptr(path.c_str(), 0, &w) == 0 || !w)
+		return nullptr;
+	std::FILE *f = _wfopen(w, L"wb");
+	bfree(w);
+	return f;
+#else
+	return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+// Writes a new file next to the settings and puts it in their place only when every byte of it was accepted; the settings
+// before it become the .bak. A write that fails touches neither. Not obs_data_save_json_safe: it does not look at the
+// results of fflush and fclose, and on a full disk a file of less than about 4 KB fails only there, so it would put an empty
+// file in the place of the settings and call that a success.
+static bool write_settings_file(const std::string &path, const std::string &json)
+{
+	if (json.empty())
+		return false;
+	const std::string tmp = path + ".tmp", bak = path + ".bak";
+	std::FILE *f = open_to_write(tmp);
+	if (!f)
+		return false;
+	bool ok = std::fwrite(json.data(), 1, json.size(), f) == json.size();
+	ok = std::fflush(f) == 0 && ok;
+	ok = std::fclose(f) == 0 && ok;
+	if (ok) {
+		const bool had = os_file_exists(path.c_str());
+		if (os_safe_replace(path.c_str(), tmp.c_str(), bak.c_str()) == 0)
+			return true;
+		// it can stop half way, with the settings already moved to the .bak: put them back
+		if (had && !os_file_exists(path.c_str()))
+			os_rename(bak.c_str(), path.c_str());
+	}
+	os_unlink(tmp.c_str()); // it holds keys, and maybe only a part
+	return false;
+}
+
 // ------------------------------------------------------------------ the source
 
 namespace {
@@ -173,6 +215,8 @@ struct Picture {
 	obs_source_t *scene = nullptr; // a strong reference
 	bool scene_active = false;     // obs_source_inc_active was called on the scene, once
 	std::string saved;             // the JSON that is in the file
+	std::atomic<bool> save_failed{false}; // the file does not hold the values of this source
+	std::string unsaved;           // the JSON that could not be written (while save_failed)
 	std::string path;              // the file of the profile this source was loaded from: it only ever saves there
 	std::string stills_checked;    // the still paths that g_still_check was made for
 };
@@ -274,6 +318,40 @@ void pic_defaults(obs_data_t *settings)
 	set_defaults(settings);
 }
 
+// Each source has a state of its own: a window that still holds the settings of an earlier profile saves to another file,
+// and must neither clear nor set the warning of the profile that is in use. The window reads the state when it opens and
+// with its buttons (OBS gives no way to change a text in it at any other time).
+void note_saved(Picture *p, bool ok)
+{
+	if (p->save_failed.exchange(!ok) == !ok)
+		return;
+	if (ok)
+		logf(LOG_INFO, "the settings are saved again");
+	else
+		logf(LOG_WARNING, "cannot save the settings (is the disk full?): without room they are lost when the profile changes or OBS closes");
+}
+
+// Tries to write again what could not be written: the operator may have made room without changing a setting. On the UI thread,
+// and always to the file of the profile that the values belong to. False when they are still not saved.
+bool save_again(Picture *p)
+{
+	if (!p->save_failed)
+		return true;
+	if (!write_settings_file(p->path, p->unsaved))
+		return false;
+	p->saved = p->unsaved;
+	p->unsaved.clear();
+	note_saved(p, true);
+	return true;
+}
+
+// p stops being the settings in use (the profile has changed, OBS closes).
+void save_last_time(Picture *p)
+{
+	if (!save_again(p))
+		logf(LOG_WARNING, "the last changes of the settings could not be saved and are lost; the file has the settings before them");
+}
+
 // Runs on the thread that changes the value (the window's), never on the graphics thread.
 void pic_update(void *data, obs_data_t *settings)
 {
@@ -286,9 +364,18 @@ void pic_update(void *data, obs_data_t *settings)
 	if (json != p->saved) {
 		// Always the file this source was loaded from: after a profile change a window that is still open must
 		// not write the old profile's values into the new profile's file.
-		if (!p->path.empty())
-			obs_data_save_json_safe(settings, p->path.c_str(), "tmp", "bak");
-		p->saved = json;
+		// What could not be written is tried again at the next change, and in save_again.
+		if (p->path.empty() || write_settings_file(p->path, json)) {
+			p->saved = json;
+			p->unsaved.clear();
+			note_saved(p, true);
+		} else {
+			p->unsaved = json;
+			note_saved(p, false);
+		}
+	} else {
+		p->unsaved.clear();
+		note_saved(p, true); // back to what the file holds: nothing is unsaved
 	}
 	if (p->stale)
 		return;
@@ -392,6 +479,17 @@ const char *hint_for(DestType t)
 	}
 }
 
+std::string status_line()
+{
+	std::string s = session_status_text();
+	if (g_pic && g_pic->save_failed)
+		s = "THE SETTINGS CANNOT BE SAVED (is the disk full?). Without room they are lost when the profile changes "
+		    "or OBS closes. Make room, change any setting, then press \"Refresh the state\": this text goes when they are "
+		    "saved.\n" +
+		    s;
+	return s;
+}
+
 // Sets what the buttons and the type lists change in the window, without a new properties object.
 void show_texts(obs_properties_t *props)
 {
@@ -400,7 +498,7 @@ void show_texts(obs_properties_t *props)
 		if (p)
 			obs_property_set_description(p, text.c_str());
 	};
-	set("status", session_status_text());
+	set("status", status_line());
 	set("stills_state", session_stills_text());
 	for (int i = 0; i < kMaxDestinations; i++)
 		set(key_of(i, "state").c_str(), session_dest_text(i));
@@ -475,7 +573,7 @@ obs_properties_t *pic_properties(void *data)
 	obs_properties_set_param(props, self, nullptr);
 	obs_data_t *cur = self ? obs_source_get_settings(self->source) : nullptr;
 
-	obs_properties_add_text(props, "status", session_status_text().c_str(), OBS_TEXT_INFO);
+	obs_properties_add_text(props, "status", status_line().c_str(), OBS_TEXT_INFO);
 	obs_properties_add_text(props, "note",
 				"Close this window with OK (Cancel puts the old values back). Do not press Ctrl+Z in OBS after "
 				"changing these settings while live.",
@@ -637,6 +735,7 @@ void picture_destroy()
 	}
 	if (!g_pic)
 		return;
+	save_last_time(g_pic);
 	set_scene(g_pic, nullptr);
 	obs_source_t *draw = g_pic->draw;
 	g_pic->draw = nullptr;
@@ -667,6 +766,20 @@ void picture_refresh_stills_check()
 	check_stills(g_pic, picture_config());
 }
 
+// OBS fires this before it copies the folder of a profile (rename, duplicate): what is not saved would be missing in the copy.
+void picture_save_again()
+{
+	if (g_pic)
+		save_again(g_pic);
+}
+
+// Whether the profile that OBS uses now has settings of the plugin. A profile that OBS has just made has none.
+bool picture_profile_has_file()
+{
+	const std::string path = settings_path();
+	return !path.empty() && (os_file_exists(path.c_str()) || os_file_exists((path + ".bak").c_str()));
+}
+
 // The profile has just changed. The values of the new profile go into a NEW source. A window that is still
 // open keeps the old source, which only ever saves to the old profile's file (so its Cancel cannot write the old
 // destinations and keys into the new profile), and which no longer tells the session anything.
@@ -675,6 +788,7 @@ void picture_reload()
 	if (!g_pic)
 		return; // nothing was made yet: the first use loads the new profile
 	Picture *old = g_pic;
+	save_last_time(old);
 	old->stale = true;
 	set_scene(old, nullptr);
 	obs_source_t *draw = old->draw;

@@ -183,6 +183,10 @@ static void test_urls()
 	CHECK_STR(check_server("rtmp://127.0.0.1:1935/live"), "");
 	CHECK_STR(check_server("rtmp://[::1]:1935/live"), "");
 	CHECK(!check_server("rtmp://user:pw@host/app").empty()); // OBS would take "user" as the host
+	CHECK(!check_server("rtmp://host/app/x@y").empty()); // OBS writes the whole address to its log
+	CHECK(!check_server("rtmp://host/app?user=x@y").empty());
+	CHECK(!check_server("rtmp://host/app@").empty());
+	CHECK_STR(check_key("name@12345"), ""); // some networks have an @ in the stream name; it belongs into the key field
 	CHECK(!check_server("rtmp://host/app#frag").empty());
 	CHECK_STR(check_server("rtmp://host/app?token=abc"), ""); // allowed: some servers want it
 	CHECK(!check_server("").empty());
@@ -344,6 +348,12 @@ static void test_texts()
 	CHECK_STR(session_text(s), "Running: 1080x1920, 30 fps, x264, picture composed from the program. Not applied yet: size. Press Stop, then Start");
 	s.mode = Mode::Idle;
 	CHECK_STR(session_text(s), "No GPU encoder"); // a notice belongs to a running session only
+	s.mode = Mode::Stopping;
+	CHECK_STR(session_text(s), "Stopping");
+	s.stop_note = "A server does not answer";
+	CHECK_STR(session_text(s), "Stopping. A server does not answer");
+	s.mode = Mode::Idle;
+	CHECK_STR(session_text(s), "No GPU encoder"); // gone when the stop has ended
 
 	d.state = DestState::Stopped;
 	d.error = "Paused: OBS's own stream was dropping frames";

@@ -9,6 +9,7 @@
 //   minimal  load, open the settings, unload (to look for leaks)
 //   bare     libobs and the test objects only, no plugin (what leaks without it)
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,7 +23,9 @@
 #include <dlfcn.h>
 #include <functional>
 #include <mutex>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -54,6 +57,7 @@ void fake_frontend_set_service(obs_service_t *service);
 int fake_frontend_opened_properties(char *name, int size);
 obs_source_t *fake_frontend_opened_source(void);
 void fake_frontend_release_source(void);
+void fake_frontend_set_reset_video(void (*fn)(void));
 }
 
 struct NtjVerticalDebug {
@@ -103,6 +107,44 @@ static void step(const char *s)
 		g_stop_here = nullptr; // finish() makes a step of its own
 		f();
 	}
+}
+
+// ------------------------------------------------------------------ threads of OBS
+//
+// The RTMP output of OBS connects on a thread that detaches itself at its end, and a stop of the output joins that thread. Both at
+// once is a use of freed memory in the C library, which crashes only now and then. These two stand before those of the C library
+// for the whole process and count every such case, so that a test does not depend on the crash.
+static std::atomic<pthread_t> g_joined_now[64];
+static std::atomic<int> g_joins{0}, g_detached_in_join{0};
+template <typename F> static F libc_function(const char *name)
+{
+	return reinterpret_cast<F>(dlsym(RTLD_NEXT, name));
+}
+extern "C" int pthread_join(pthread_t t, void **result)
+{
+	static const auto real = libc_function<int (*)(pthread_t, void **)>("pthread_join");
+	std::atomic<pthread_t> *slot = nullptr;
+	for (auto &j : g_joined_now) {
+		pthread_t none = 0;
+		if (j.compare_exchange_strong(none, t)) {
+			slot = &j;
+			break;
+		}
+	}
+	g_joins++;
+	const int r = real(t, result);
+	if (slot)
+		*slot = 0;
+	return r;
+}
+extern "C" int pthread_detach(pthread_t t) noexcept
+{
+	static const auto real = libc_function<int (*)(pthread_t) noexcept>("pthread_detach");
+	for (auto &j : g_joined_now) {
+		if (j == t)
+			g_detached_in_join++;
+	}
+	return real(t);
 }
 
 // ------------------------------------------------------------------ log
@@ -454,6 +496,27 @@ static void register_probe_output()
 	obs_register_output(&out);
 }
 
+// Something else that uses the AAC encoder of OBS's stream, so that it stays active. A late connect finds it active then. If
+// it is not, libobs (32 and 33) pairs the two idle encoders and never lets go of the pair when the encoders were shut down
+// meanwhile: 4 small allocations of libobs, not of the plugin, that would hide a real leak in the last check.
+static void register_audio_user()
+{
+	obs_output_info out = {};
+	out.id = "ntj_test_audio_user";
+	out.flags = OBS_OUTPUT_AUDIO | OBS_OUTPUT_ENCODED;
+	out.get_name = [](void *) { return "audio user"; };
+	out.create = [](obs_data_t *, obs_output_t *o) -> void * { return o; };
+	out.destroy = [](void *) {};
+	out.start = [](void *d) -> bool {
+		obs_output_t *o = (obs_output_t *)d;
+		return obs_output_can_begin_data_capture(o, 0) && obs_output_initialize_encoders(o, 0) &&
+		       obs_output_begin_data_capture(o, 0);
+	};
+	out.stop = [](void *d, uint64_t) { obs_output_end_data_capture((obs_output_t *)d); };
+	out.encoded_packet = [](void *, encoder_packet *) {};
+	obs_register_output(&out);
+}
+
 static obs_output_t *g_probe_output = nullptr;
 static bool probe_start(double fps)
 {
@@ -543,6 +606,209 @@ static void clear_dests()
 static std::string g_dir;
 static int g_port = 19350;
 static int next_port() { return g_port++; }
+
+// A server that takes the connection and never answers: an output stays inside its connect attempt, which nobody can interrupt.
+class SilentServer {
+	int fd = -1, port;
+
+public:
+	SilentServer() : SilentServer(next_port()) {}
+	explicit SilentServer(int on_port) : port(on_port)
+	{
+		fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		const int one = 1; // connections of a server that was there before may still be closing
+		if (fd >= 0)
+			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in a = {};
+		a.sin_family = AF_INET;
+		a.sin_port = htons((uint16_t)port);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (fd >= 0 && (bind(fd, (sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 8) != 0)) {
+			::close(fd);
+			fd = -1;
+		}
+	}
+	SilentServer(const SilentServer &) = delete;
+	SilentServer &operator=(const SilentServer &) = delete;
+	~SilentServer() { close(); }
+	bool ok() const { return fd >= 0; }
+	std::string url() const { return "rtmp://127.0.0.1:" + std::to_string(port) + "/live"; }
+	void close() // ends the connect attempts
+	{
+		if (fd >= 0)
+			::close(fd);
+		fd = -1;
+	}
+};
+
+// A server that takes the connection but answers only when it is told to: from then on it passes everything between the
+// output and a real receiver. A connect attempt that the plugin cannot interrupt succeeds late.
+class LateServer {
+	int fd = -1, port = next_port(), up_port;
+	std::atomic<bool> answering{false}, quit{false};
+	std::thread worker;
+
+	static void addr_of(sockaddr_in &a, int p)
+	{
+		a = {};
+		a.sin_family = AF_INET;
+		a.sin_port = htons((uint16_t)p);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	}
+	// everything that has come on one side goes out on the other; false when that side has ended
+	static bool pass(int from, int to)
+	{
+		char buf[16384];
+		const ssize_t n = recv(from, buf, sizeof(buf), 0);
+		for (ssize_t done = 0; done < n;) {
+			const ssize_t w = send(to, buf + done, (size_t)(n - done), MSG_NOSIGNAL);
+			if (w <= 0)
+				return false;
+			done += w;
+		}
+		return n > 0;
+	}
+	void loop()
+	{
+		pollfd l = {fd, POLLIN, 0};
+		while (!quit && poll(&l, 1, 50) <= 0) {
+		}
+		const int in = quit ? -1 : accept(fd, nullptr, nullptr);
+		while (in >= 0 && !quit && !answering)
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		int out = -1;
+		if (in >= 0 && !quit) {
+			sockaddr_in a;
+			addr_of(a, up_port);
+			out = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			if (out >= 0 && connect(out, (sockaddr *)&a, sizeof(a)) == 0) {
+				pollfd p[2] = {{in, POLLIN, 0}, {out, POLLIN, 0}};
+				for (bool open = true; open && !quit;) {
+					if (poll(p, 2, 50) <= 0)
+						continue;
+					if (p[0].revents)
+						open = pass(in, out);
+					if (open && p[1].revents)
+						open = pass(out, in);
+				}
+			}
+		}
+		if (out >= 0)
+			::close(out);
+		if (in >= 0)
+			::close(in);
+	}
+
+public:
+	explicit LateServer(int receiver_port) : up_port(receiver_port)
+	{
+		sockaddr_in a;
+		addr_of(a, port);
+		fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0 && (bind(fd, (sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 1) != 0)) {
+			::close(fd);
+			fd = -1;
+		}
+		if (fd >= 0)
+			worker = std::thread([this] { loop(); });
+	}
+	LateServer(const LateServer &) = delete;
+	LateServer &operator=(const LateServer &) = delete;
+	~LateServer() { close(); }
+	bool ok() const { return fd >= 0; }
+	std::string url() const { return "rtmp://127.0.0.1:" + std::to_string(port) + "/live"; }
+	void answer() { answering = true; }
+	void close()
+	{
+		quit = true;
+		if (worker.joinable())
+			worker.join();
+		if (fd >= 0)
+			::close(fd);
+		fd = -1;
+	}
+};
+
+// OBS runs tasks for its window on the thread of the window: at once when it is asked on that thread. Here that is the thread of
+// the test; what other threads ask for runs when it calls run_ui_tasks.
+static const std::thread::id g_ui_thread = std::this_thread::get_id();
+static std::mutex g_ui_mx;
+static std::vector<std::pair<obs_task_t, void *>> g_ui_tasks;
+static void queue_ui_task(obs_task_t task, void *param, bool)
+{
+	if (std::this_thread::get_id() == g_ui_thread) {
+		task(param);
+		return;
+	}
+	std::lock_guard<std::mutex> lk(g_ui_mx);
+	g_ui_tasks.push_back({task, param});
+}
+static void run_ui_tasks()
+{
+	std::vector<std::pair<obs_task_t, void *>> now;
+	{
+		std::lock_guard<std::mutex> lk(g_ui_mx);
+		now.swap(g_ui_tasks);
+	}
+	for (auto &t : now)
+		t.first(t.second);
+}
+
+// What OBS does right after PROFILE_CHANGING: it sets the size of the new profile. Not possible while its video is in use.
+static int reset_main_size(uint32_t w, uint32_t h)
+{
+	obs_video_info ovi = {};
+	if (!obs_get_video_info(&ovi))
+		return OBS_VIDEO_FAIL;
+	ovi.base_width = ovi.output_width = w;
+	ovi.base_height = ovi.output_height = h;
+	return obs_reset_video(&ovi);
+}
+
+static bool main_size_is(uint32_t w, uint32_t h)
+{
+	obs_video_info now = {};
+	return obs_get_video_info(&now) && now.output_width == w && now.output_height == h;
+}
+// OBS's own ResetVideo, for a profile with 480x272: how often it was asked for, and what came of it
+static int g_resets_asked = 0, g_reset_code = OBS_VIDEO_FAIL;
+static void reset_for_profile()
+{
+	g_resets_asked++;
+	g_reset_code = reset_main_size(480, 272);
+}
+static double seconds_of(const std::function<void()> &f)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	f();
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The pictures that the first destination has sent.
+static int pictures_sent()
+{
+	int n = 0;
+	obs_enum_outputs(
+		[](void *p, obs_output_t *o) {
+			const char *name = obs_output_get_name(o);
+			if (name && std::strcmp(name, "ntj vertical 1") == 0)
+				*(int *)p = obs_output_get_total_frames(o);
+			return true;
+		},
+		&n);
+	return n;
+}
+// Seconds of clock time say nothing about what has been sent: on a slow PC the encoder of the [V] canvas is behind, and the longer it
+// runs the more (every picture is encoded, none is left out). Waits until the pictures of this moment and of `more` seconds after
+// it have gone out. The count begins after `started`, so it cannot be reached too early.
+static bool sent_beyond_now(std::chrono::steady_clock::time_point started, double more, int fps = 30)
+{
+	const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+	const int needed = (int)std::ceil((now + more) * fps);
+	const double took = seconds_of([&] { wait_until([&] { return pictures_sent() >= needed; }, 180000); });
+	std::printf("    %.1f s after the start: %d pictures sent %.1f s later, %d needed\n", now, pictures_sent(), took, needed);
+	return pictures_sent() >= needed;
+}
 
 static void toggle() { fake_frontend_menu(1); }
 static bool idle() { return status().rfind("Not sending", 0) == 0; }
@@ -675,6 +941,7 @@ static void on_segv(int)
 int main(int argc, char **argv)
 {
 	signal(SIGSEGV, on_segv);
+	setvbuf(stdout, nullptr, _IOLBF, 0); // after a crash the lines before it are there, also in a pipe
 	if (argc != 4 && argc != 5) {
 		std::printf("usage: headless_test <plugin.so> <plugin data dir> <scratch dir> [cpu|minimal|bare|canvas]\n");
 		return 2;
@@ -701,7 +968,10 @@ int main(int argc, char **argv)
 	base_set_log_handler(log_handler, nullptr);
 	register_test_types();
 	register_probe_output();
+	register_audio_user();
 	register_main_output();
+	obs_set_ui_task_handler(queue_ui_task);
+	fake_frontend_set_reset_video(reset_for_profile);
 	e = bench::load_plugin("/usr/lib/x86_64-linux-gnu/obs-plugins/rtmp-services.so",
 			       "/usr/share/obs/obs-plugins/rtmp-services");
 	CHECK(e.empty(), "%s", e.c_str());
@@ -765,6 +1035,7 @@ int main(int argc, char **argv)
 		bench::stop_obs();
 		std::printf("    libobs is down\n");
 		std::fflush(stdout);
+		CHECK(g_detached_in_join == 0, "%d threads of OBS detached themselves while they were joined", g_detached_in_join.load());
 		long leaks = bnum_allocs();
 		CHECK(leaks == 0, "libobs reports %ld allocations that were not freed", leaks);
 		std::printf("%d checks passed, %d failed\n", g_pass, g_fail);
@@ -1784,6 +2055,7 @@ int main(int argc, char **argv)
 		auto r1 = receiver("vscene.mkv");
 		clear_dests();
 		set_dest(1, true, r1->url(), "bench");
+		const auto started = std::chrono::steady_clock::now();
 		toggle();
 		CHECK(live_states({1}), "status '%s'", status().c_str());
 		CHECK(status() == "Running: 720x1280, 30 fps, x264 (software), own canvas ([V] scene)", "status '%s'",
@@ -1795,8 +2067,10 @@ int main(int argc, char **argv)
 		bench::Usage u = bench::measure(3);
 		std::printf("    [V] canvas, one destination: %.3f cpu, %.2f ms per frame\n", u.cpu, u.render_ms);
 		// the scene collection is cleared: the plugin must let go of the scene and show the program
+		CHECK(obs_source_active(solid), "the [V] scene is not active: this step tests nothing");
 		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP);
-		sleep_s(8); // on a slow PC the encoder is seconds behind; a scene that is not let go of stays to the end of the file
+		CHECK(!obs_source_active(solid), "the [V] scene is still active after the event");
+		CHECK(sent_beyond_now(started, 2), "the pictures after the event did not go out: the file cannot show them");
 		stop_and_wait();
 		nothing_left("after the canvas");
 		r1->stop();
@@ -2010,6 +2284,634 @@ int main(int argc, char **argv)
 		obs_data_release(cfg);
 	}
 
+	step("a profile change while a stop is still under way: OBS can change its size at once");
+	{
+		SilentServer silent;
+		CHECK(silent.ok());
+		clear_dests();
+		set_dest(1, true, silent.url(), "bench");
+		toggle();
+		CHECK(running() && dest_state(1) == "Connecting", "status '%s', state '%s'", status().c_str(), dest_state(1).c_str());
+		sleep_s(1); // the output is inside its connect attempt now
+		CHECK(obs_video_active(), "the callback on OBS's video is not there: this step tests nothing");
+		toggle();
+		sleep_s(0.5);
+		CHECK(status() == "Stopping", "status '%s'", status().c_str());
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING);
+		CHECK(!obs_video_active(), "the plugin still holds OBS's video after the event");
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_SUCCESS, "OBS could not set the size of the new profile (code %d)", r);
+		obs_video_info now = {};
+		CHECK(obs_get_video_info(&now) && now.output_width == 480 && now.output_height == 272, "the size is %ux%u",
+		      now.output_width, now.output_height);
+		CHECK(status() == "Stopping", "the stop ended too early for this step: '%s'", status().c_str());
+		silent.close();
+		CHECK(wait_until([] { return idle(); }, 40000), "status '%s'", status().c_str());
+		nothing_left("after the profile changed during a stop");
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+	}
+
+	step("a stop inside a connect attempt: OBS's connect thread is not joined while it detaches itself");
+	{
+		CHECK(g_joins > 0, "the join of the C library is not watched: this step tests nothing");
+		for (int round = 0; round < 3; round++) { // a crash needs several threads that end together, so all 8 destinations
+			SilentServer silent;
+			CHECK(silent.ok());
+			clear_dests();
+			for (int i = 1; i <= 8; i++)
+				set_dest(i, true, silent.url(), "bench" + std::to_string(i));
+			toggle();
+			CHECK(running() && debug().outputs == 8, "status '%s', outputs %d", status().c_str(), debug().outputs);
+			sleep_s(0.5);
+			toggle();
+			sleep_s(0.5);
+			CHECK(status() == "Stopping" && debug().outputs == 8, "status '%s', outputs %d", status().c_str(), debug().outputs);
+			silent.close();
+			const double took = seconds_of([] { wait_until([] { return idle(); }, 40000); });
+			std::printf("    the stop ended %.2f s after the server had gone\n", took);
+			CHECK(idle() && took < 5, "%.2f s, status '%s'", took, status().c_str());
+			CHECK(g_detached_in_join == 0, "round %d: %d threads detached themselves while they were joined", round + 1,
+			      g_detached_in_join.load());
+		}
+		nothing_left("after the stops inside a connect");
+	}
+
+	step("the same inside an attempt to connect again, in the pause before it, and in the moment of the first connect");
+	for (const bool inside : {false, true}) {
+		std::string err;
+		const int port = next_port();
+		auto r1 = bench::Receiver::start(port, g_dir + "/again.mkv", err);
+		CHECK(r1 != nullptr, "%s", err.c_str());
+		clear_dests();
+		set_dest(1, true, r1->url(), "bench");
+		toggle();
+		CHECK(live_states({1}), "status '%s'", status().c_str());
+		r1->stop();
+		SilentServer silent(port); // the same address does not answer any more
+		CHECK(silent.ok());
+		CHECK(wait_until([] { return dest_state(1).rfind("Connection lost, trying again", 0) == 0; }, 10000), "state '%s'", dest_state(1).c_str());
+		sleep_s(inside ? 4 : 0.5); // OBS connects again after 2 s
+		toggle();
+		if (inside) {
+			sleep_s(0.5);
+			CHECK(status() == "Stopping", "status '%s': this step tests nothing", status().c_str());
+			silent.close();
+		}
+		const double took = seconds_of([] { wait_until([] { return idle(); }, 40000); });
+		std::printf("    %s: the stop took %.2f s\n", inside ? "inside the attempt, after the server had gone" : "in the pause", took);
+		CHECK(idle() && took < 5, "%.2f s, status '%s'", took, status().c_str());
+	}
+	for (int round = 0; round < 6; round++) {
+		std::string err;
+		auto r1 = bench::Receiver::start(next_port(), g_dir + "/moment.mkv", err);
+		CHECK(r1 != nullptr, "%s", err.c_str());
+		clear_dests();
+		set_dest(1, true, r1->url(), "bench");
+		toggle();
+		sleep_s(0.02 * round);
+		toggle();
+		CHECK(wait_until([] { return idle(); }, 15000), "round %d: status '%s'", round + 1, status().c_str());
+		r1->stop();
+	}
+	CHECK(g_detached_in_join == 0, "%d threads detached themselves while they were joined", g_detached_in_join.load());
+	nothing_left("after the stops around a connect");
+
+	step("a profile change right after Stop: a destination that is saying goodbye does not wait for pictures that no longer come");
+	{
+		auto r1 = receiver("profile_stop.mkv");
+		clear_dests();
+		set_dest(1, true, r1->url(), "bench");
+		toggle();
+		CHECK(live_states({1}), "status '%s'", status().c_str());
+		toggle();
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING);
+		CHECK(!obs_video_active(), "the plugin still holds OBS's video after the event");
+		CHECK(wait_until([] { return idle(); }, 4000), "status '%s'", status().c_str());
+		wait_until([] { return idle(); }, 15000);
+		nothing_left("after the profile changed right after Stop");
+		r1->stop();
+	}
+
+	step("the same with the canvas of a [V] scene: it is gone when the event returns");
+	{
+		obs_scene_t *vs = obs_scene_create("Profile [V]");
+		obs_scene_add(vs, bands);
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", true); });
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		SilentServer silent;
+		CHECK(silent.ok());
+		clear_dests();
+		set_dest(1, true, silent.url(), "bench");
+		toggle();
+		CHECK(running() && debug().canvases == 1, "status '%s', canvases %d", status().c_str(), debug().canvases);
+		sleep_s(1);
+		toggle();
+		sleep_s(0.5);
+		CHECK(status() == "Stopping", "status '%s'", status().c_str());
+		std::thread later([&] {
+			sleep_s(1);
+			silent.close();
+		});
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING);
+		NtjVerticalDebug d = debug();
+		CHECK(d.canvases == 0 && d.encoders == 0 && d.outputs == 0, "canvases %d encoders %d outputs %d", d.canvases, d.encoders,
+		      d.outputs);
+		CHECK(!obs_video_active());
+		CHECK(idle(), "status '%s'", status().c_str());
+		later.join();
+		wait_until([] { return idle(); }, 40000);
+		nothing_left("after the profile changed during a stop, with the canvas");
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", false); });
+		drop_scene(vs);
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+	}
+
+	step("a profile change while a normal destination is inside its connect: the event waits for it, OBS's video is not freed under it");
+	for (const bool follow : {true, false}) {
+		std::printf("    %s\n", follow ? "OBS's stream ends the whole session" : "OBS's stream ends the normal destinations only");
+		auto r1 = receiver("late_v.mkv");
+		const int port = next_port();
+		std::string err;
+		auto r2 = bench::Receiver::start(port, g_dir + "/late_n.mkv", err);
+		CHECK(r2 != nullptr, "%s", err.c_str());
+		LateServer late(port);
+		CHECK(late.ok());
+		clear_dests();
+		apply([&](obs_data_t *d) { obs_data_set_bool(d, "follow_obs", follow); });
+		set_dest(1, true, r1->url(), "bench");
+		set_dest(2, false, late.url(), "bench");
+		MainStream main_stream;
+		CHECK(main_stream.start());
+		if (!follow)
+			toggle();
+		CHECK(live_states({1}), "status '%s', state '%s'", status().c_str(), dest_state(1).c_str());
+		CHECK(dest_state(2) == "Connecting", "state '%s'", dest_state(2).c_str());
+		// the vertical destination is stopped at once and does not keep the AAC encoder active for the late connect
+		obs_output_t *audio_user = obs_output_create("ntj_test_audio_user", "audio user", nullptr, nullptr);
+		obs_output_set_audio_encoder(audio_user, main_stream.stream->audio_encoder(), 0);
+		CHECK(obs_output_start(audio_user));
+		sleep_s(1);
+		main_stream.stop();
+		sleep_s(0.5);
+		CHECK(debug().outputs >= 1 && dest_state(2) == "Stopping", "outputs %d, state '%s': this step tests nothing", debug().outputs,
+		      dest_state(2).c_str());
+		CHECK(follow ? status() == "Stopping" : running(), "status '%s'", status().c_str());
+		std::thread later([&] { // both ends of a slow connect: it fails, or it succeeds after all
+			sleep_s(1);
+			if (follow)
+				late.close();
+			else
+				late.answer();
+		});
+		const double took = seconds_of([] { fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING); });
+		std::printf("    the event took %.2f s\n", took);
+		CHECK(took < 4.5, "%.2f s", took);
+		CHECK(dest_state(2) != "Stopping" && dest_state(2) != "Live", "the normal destination is still there: '%s'", dest_state(2).c_str());
+		CHECK(!obs_video_active(), "the plugin still holds OBS's video after the event");
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_SUCCESS && main_size_is(480, 272), "OBS could not set the size of the new profile (code %d)", r);
+		later.join();
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		run_ui_tasks();
+		CHECK(g_resets_asked == 0, "OBS had its size already, and was asked %d times", g_resets_asked);
+		late.close();
+		obs_output_stop(audio_user);
+		CHECK(wait_until([&] { return !obs_output_active(audio_user); }, 3000));
+		obs_output_release(audio_user);
+		nothing_left("after the profile changed during the connect of a normal destination");
+		r1->stop();
+		r2->stop();
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+	}
+
+	step("the same, but the server does not answer for longer than the window waits: OBS keeps its video, and takes the new size later");
+	{
+		const int port = next_port();
+		std::string err;
+		auto r1 = bench::Receiver::start(port, g_dir + "/very_late.mkv", err);
+		CHECK(r1 != nullptr, "%s", err.c_str());
+		LateServer late(port);
+		CHECK(late.ok());
+		clear_dests();
+		apply([&](obs_data_t *d) { obs_data_set_bool(d, "follow_obs", true); });
+		set_dest(1, false, late.url(), "bench");
+		MainStream main_stream;
+		CHECK(main_stream.start());
+		CHECK(wait_until([] { return running() && dest_state(1) == "Connecting"; }, 5000), "status '%s', state '%s'", status().c_str(),
+		      dest_state(1).c_str());
+		obs_output_t *audio_user = obs_output_create("ntj_test_audio_user", "audio user", nullptr, nullptr);
+		obs_output_set_audio_encoder(audio_user, main_stream.stream->audio_encoder(), 0);
+		CHECK(obs_output_start(audio_user));
+		sleep_s(1);
+		main_stream.stop();
+		sleep_s(0.5);
+		CHECK(debug().outputs == 1 && status() == "Stopping", "outputs %d, status '%s'", debug().outputs, status().c_str());
+		// OBS's settings window can reset the video too, and sends no event before it
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE, "OBS freed the video of an output that is still connecting (code %d)", r);
+		const double took = seconds_of([] { fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING); });
+		std::printf("    the event took %.2f s\n", took);
+		CHECK(took > 4 && took < 7, "%.2f s", took);
+		CHECK(debug().outputs == 1, "outputs %d", debug().outputs);
+		r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE && main_size_is(kMainW, kMainH), "code %d", r);
+		CHECK(status().find("Stopping. A server does not answer") == 0, "status '%s'", status().c_str());
+		CHECK(log_contains("OBS keeps its video settings until the stop has ended"));
+		CHECK(g_resets_asked == 0, "OBS was asked %d times", g_resets_asked);
+		late.answer(); // the connect succeeds now, after the stop, with the encoders of a stream that has ended
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		obs_output_stop(audio_user);
+		CHECK(wait_until([&] { return !obs_output_active(audio_user); }, 3000));
+		obs_output_release(audio_user);
+		wait_until([] { run_ui_tasks(); return g_resets_asked > 0; }, 3000);
+		CHECK(g_resets_asked == 1 && g_reset_code == OBS_VIDEO_SUCCESS && main_size_is(480, 272), "asked %d times, code %d", g_resets_asked,
+		      g_reset_code);
+		late.close();
+		nothing_left("after the profile changed and a server answered late");
+		r1->stop();
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		g_resets_asked = 0;
+	}
+
+	step("the wait has the same end with the canvas of a [V] scene");
+	{
+		obs_scene_t *vs = obs_scene_create("Late [V]");
+		obs_scene_add(vs, bands);
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", true); });
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		SilentServer silent;
+		CHECK(silent.ok());
+		clear_dests();
+		set_dest(1, true, silent.url(), "bench");
+		toggle();
+		CHECK(running() && debug().canvases == 1, "status '%s', canvases %d", status().c_str(), debug().canvases);
+		sleep_s(1);
+		std::thread limit([&] { // the plugin before this limit waited for as long as the server is silent
+			sleep_s(9);
+			silent.close();
+		});
+		const double took = seconds_of([] { fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING); });
+		std::printf("    the event took %.2f s\n", took);
+		CHECK(took < 7, "%.2f s", took);
+		CHECK(debug().canvases == 1, "canvases %d", debug().canvases);
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE, "OBS freed the video of the canvas while an output uses it (code %d)", r);
+		limit.join();
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		wait_until([] { run_ui_tasks(); return g_resets_asked > 0; }, 3000);
+		CHECK(g_resets_asked == 1 && g_reset_code == OBS_VIDEO_SUCCESS && main_size_is(480, 272), "asked %d times, code %d", g_resets_asked,
+		      g_reset_code);
+		nothing_left("after the profile changed and a server was silent, with the canvas");
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", false); });
+		drop_scene(vs);
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		g_resets_asked = 0;
+	}
+
+	step("the canvas of a [V] scene while a server does not answer: OBS does not free its video, while live and while stopping");
+	for (const bool stopping : {false, true}) {
+		std::printf("    the server answers %s\n", stopping ? "after the stop" : "while the session runs");
+		obs_scene_t *vs = obs_scene_create("Held [V]");
+		obs_scene_add(vs, bands);
+		apply([](obs_data_t *d) {
+			obs_data_set_bool(d, "use_vscenes", true);
+			obs_data_set_bool(d, "follow_obs", false);
+		});
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		const int port = next_port();
+		std::string err;
+		auto r1 = bench::Receiver::start(port, g_dir + (stopping ? "/held_s.mkv" : "/held_r.mkv"), err);
+		CHECK(r1 != nullptr, "%s", err.c_str());
+		LateServer late(port);
+		CHECK(late.ok());
+		clear_dests();
+		set_dest(1, true, late.url(), "bench");
+		// the sound comes from the AAC encoder of a stream that ends: it stays active for the late connect (see register_audio_user)
+		MainStream main_stream;
+		CHECK(main_stream.start());
+		obs_output_t *audio_user = obs_output_create("ntj_test_audio_user", "audio user", nullptr, nullptr);
+		obs_output_set_audio_encoder(audio_user, main_stream.stream->audio_encoder(), 0);
+		CHECK(obs_output_start(audio_user));
+		toggle();
+		CHECK(running() && debug().canvases == 1, "status '%s', canvases %d", status().c_str(), debug().canvases);
+		main_stream.stop();
+		sleep_s(1); // the output is inside its connect attempt, and nothing of OBS's own uses the video any more
+		CHECK(dest_state(1) == "Connecting" && running(), "state '%s', status '%s'", dest_state(1).c_str(), status().c_str());
+		// what OBS's settings window does on OK: no event comes before it
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE && main_size_is(kMainW, kMainH),
+		      "OBS freed the video of the canvas while an output is connecting (code %d)", r);
+		if (stopping) {
+			toggle();
+			sleep_s(0.5);
+			CHECK(status() == "Stopping" && debug().outputs == 1 && debug().canvases == 1, "status '%s', outputs %d, canvases %d",
+			      status().c_str(), debug().outputs, debug().canvases);
+			r = reset_main_size(480, 272);
+			CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE && main_size_is(kMainW, kMainH),
+			      "OBS freed the video of the canvas during a stop (code %d)", r);
+			late.answer(); // the connect succeeds now, after the stop
+		} else {
+			late.answer();
+			CHECK(live_states({1}), "state '%s'", dest_state(1).c_str());
+			stop_and_wait();
+		}
+		CHECK(wait_until([] { return idle(); }, 40000), "status '%s'", status().c_str());
+		obs_output_stop(audio_user);
+		CHECK(wait_until([&] { return !obs_output_active(audio_user); }, 3000));
+		obs_output_release(audio_user);
+		late.close();
+		nothing_left("after a server that answered late, with the canvas");
+		r1->stop();
+		CHECK(!obs_video_active(), "the plugin still holds OBS's video after the stop");
+		r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		CHECK(g_resets_asked == 0, "OBS was asked %d times", g_resets_asked);
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", false); });
+		drop_scene(vs);
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+	}
+
+	step("a normal destination that is switched on while the others are being stopped waits for OBS's next stream");
+	{
+		auto r1 = receiver("closing_v.mkv"), r3 = receiver("closing_3.mkv");
+		const int port = next_port();
+		std::string err;
+		auto r2 = bench::Receiver::start(port, g_dir + "/closing_2.mkv", err);
+		CHECK(r1 && r2 && r3, "%s", err.c_str());
+		LateServer late(port);
+		CHECK(late.ok());
+		clear_dests();
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "follow_obs", false); });
+		set_dest(1, true, r1->url(), "bench");
+		set_dest(2, false, late.url(), "bench");
+		{
+			MainStream main_stream;
+			CHECK(main_stream.start());
+			toggle();
+			CHECK(live_states({1}), "state '%s'", dest_state(1).c_str());
+			CHECK(dest_state(2) == "Connecting", "state '%s'", dest_state(2).c_str());
+			main_stream.stop();
+			g_load_fn(0); // the vertical picture goes on: the speed of this machine is not the subject
+		}
+		sleep_s(0.5);
+		CHECK(running() && dest_state(2) == "Stopping", "status '%s', state '%s': this step tests nothing", status().c_str(),
+		      dest_state(2).c_str());
+		set_dest(3, false, r3->url(), "bench3");
+		bool sent = false;
+		wait_until([&] { return sent = sent || dest_state(3) == "Live" || dest_state(3) == "Connecting"; }, 6000);
+		CHECK(!sent && debug().outputs == 2, "it sends with the encoders of a stream that has ended: '%s', outputs %d",
+		      dest_state(3).c_str(), debug().outputs);
+		CHECK(dest_state(3) == "Waits for OBS's stream", "state '%s'", dest_state(3).c_str());
+		CHECK(dest_state(2) == "Stopping", "the stop ended too early for this step: '%s'", dest_state(2).c_str());
+		late.close();
+		CHECK(wait_until([] { return debug().outputs == 1; }, 15000), "outputs %d", debug().outputs);
+		CHECK(wait_until([] { return count_encoders(OBS_ENCODER_VIDEO) == 1; }, 5000), "the video encoder of the stream that has ended is still there (%d)",
+		      count_encoders(OBS_ENCODER_VIDEO));
+		CHECK(dest_state(1) == "Live" && dest_state(3) == "Waits for OBS's stream", "states '%s' '%s'", dest_state(1).c_str(),
+		      dest_state(3).c_str());
+		set_dest(2, false, late.url(), "bench", false);
+		{
+			MainStream main_stream; // the next stream of OBS starts it
+			CHECK(main_stream.start());
+			CHECK(live_states({1, 3}), "states '%s' '%s'", dest_state(1).c_str(), dest_state(3).c_str());
+			main_stream.stop();
+			g_load_fn(0);
+		}
+		CHECK(wait_until([] { return debug().outputs == 1; }, 15000), "outputs %d", debug().outputs);
+		stop_and_wait();
+		g_load_fn(-1);
+		nothing_left("after a normal destination that was switched on during a stop");
+		r1->stop();
+		r2->stop();
+		r3->stop();
+	}
+
+	// what OBS's window shows after a change of the profile, with the settings of that profile
+	auto open_profile = [&](const char *dir) {
+		run("mkdir -p '" + g_dir + dir + "'");
+		fake_frontend_set_profile_path((g_dir + dir).c_str());
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGED);
+		fake_frontend_release_source();
+		g_picture = nullptr;
+		fake_frontend_menu(0);
+		g_picture = fake_frontend_opened_source();
+		CHECK(g_picture != nullptr);
+	};
+	// A vertical destination is live, OBS's stream has ended, and a normal destination is still inside its connect attempt.
+	auto live_with_a_silent_normal_one = [&](bench::Receiver &r, SilentServer &silent) {
+		clear_dests();
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "follow_obs", false); });
+		set_dest(1, true, r.url(), "bench");
+		set_dest(2, false, silent.url(), "bench");
+		MainStream main_stream;
+		CHECK(main_stream.start());
+		toggle();
+		CHECK(live_states({1}), "state '%s'", dest_state(1).c_str());
+		CHECK(dest_state(2) == "Connecting", "state '%s'", dest_state(2).c_str());
+		main_stream.stop();
+		g_load_fn(0); // the vertical picture goes on: the speed of this machine is not the subject
+		sleep_s(0.5);
+		CHECK(running() && dest_state(1) == "Live" && dest_state(2) == "Stopping", "status '%s', states '%s' '%s': this step tests nothing",
+		      status().c_str(), dest_state(1).c_str(), dest_state(2).c_str());
+	};
+
+	step("Stop while a normal destination of a stream that has ended is still inside its connect: the vertical one ends at once");
+	{
+		auto r1 = receiver("stop_rest.mkv");
+		SilentServer silent;
+		CHECK(r1 && silent.ok());
+		live_with_a_silent_normal_one(*r1, silent);
+		toggle();
+		CHECK(status() == "Stopping", "status '%s'", status().c_str());
+		const double took = seconds_of([] { wait_until([] { return debug().outputs == 1; }, 8000); });
+		std::printf("    the vertical destination was gone after %.2f s\n", took);
+		CHECK(took < 4 && dest_state(1) == "Stopped", "%.2f s, state '%s'", took, dest_state(1).c_str());
+		CHECK(debug().outputs == 1 && dest_state(2) == "Stopping" && status() == "Stopping", "outputs %d, state '%s', status '%s'", debug().outputs,
+		      dest_state(2).c_str(), status().c_str());
+		const int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE, "OBS freed the video of an output that is still connecting (code %d)", r);
+		silent.close();
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		g_load_fn(-1);
+		nothing_left("after Stop during the stop of a normal destination");
+		CHECK(!obs_video_active(), "the plugin still holds OBS's video after the stop");
+		r1->stop();
+	}
+
+	step("the profile changes in that state and the server stays silent: the window says why, and nothing of the new profile starts");
+	for (const bool canvas : {false, true}) {
+		std::printf("    %s\n", canvas ? "the canvas of a [V] scene" : "the composed picture");
+		auto r1 = receiver(canvas ? "old_c.mkv" : "old_m.mkv");
+		SilentServer silent, next; // next: the server of the new profile. An output that connects to it stays there
+		CHECK(r1 && silent.ok() && next.ok());
+		open_profile("/profile3");
+		clear_dests();
+		apply([](obs_data_t *d) {
+			obs_data_set_string(d, "size", "720x1280");
+			obs_data_set_bool(d, "follow_obs", false);
+		});
+		set_dest(3, true, next.url(), "bench");
+		open_profile("/profile1");
+		obs_scene_t *vs = nullptr;
+		if (canvas) {
+			vs = obs_scene_create("Next [V]");
+			obs_scene_add(vs, bands);
+			apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", true); });
+			fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		}
+		live_with_a_silent_normal_one(*r1, silent);
+		CHECK(debug().canvases == (canvas ? 1 : 0), "canvases %d", debug().canvases);
+		const double took = seconds_of([] { fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGING); });
+		std::printf("    the event took %.2f s\n", took);
+		CHECK(took > 4 && took < 7, "%.2f s", took);
+		CHECK(status().find("Stopping. A server does not answer") == 0, "status '%s'", status().c_str());
+		CHECK(debug().outputs == 1, "outputs %d: the vertical destination of the profile before still sends", debug().outputs);
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE && main_size_is(kMainW, kMainH), "code %d", r);
+		open_profile("/profile3");
+		bool started = false;
+		wait_until([&] { return started = started || debug().outputs > 1 || dest_state(3) == "Connecting" || dest_state(3) == "Live"; }, 5000);
+		CHECK(!started, "a destination of the new profile was started in the session that is ending: '%s', outputs %d", dest_state(3).c_str(),
+		      debug().outputs);
+		CHECK(status().find("Stopping. A server does not answer") == 0, "status '%s'", status().c_str());
+		CHECK(g_resets_asked == 0, "OBS was asked %d times", g_resets_asked);
+		silent.close();
+		next.close();
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		wait_until([] { run_ui_tasks(); return g_resets_asked > 0; }, 3000);
+		CHECK(g_resets_asked == 1 && g_reset_code == OBS_VIDEO_SUCCESS && main_size_is(480, 272), "asked %d times, code %d", g_resets_asked,
+		      g_reset_code);
+		if (running()) // the plugin before this was repaired could go on here
+			stop_and_wait();
+		g_load_fn(-1);
+		nothing_left("after the profile changed during the stop of a normal destination");
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		g_resets_asked = 0;
+		open_profile("/profile1");
+		if (canvas) {
+			apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", false); });
+			drop_scene(vs);
+			fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		}
+		r1->stop();
+	}
+
+	// OBS makes a new profile without PROFILE_CHANGING: the list changes, OBS tries to set the size, and then the profile has changed.
+	step("a new profile is made while live, or while a stop is under way: OBS gets its new size when the stop has ended");
+	for (const int when : {0, 1, 2}) {
+		const bool stopping = when == 1, ended = when == 2;
+		std::printf("    %s\n", stopping ? "while a stop is under way" : ended ? "the stop ends before the profile has changed" : "while live");
+		auto r1 = receiver("made.mkv");
+		SilentServer silent;
+		CHECK(r1 && silent.ok());
+		clear_dests();
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "follow_obs", false); });
+		set_dest(1, true, stopping ? silent.url() : r1->url(), "bench");
+		toggle();
+		if (stopping) {
+			CHECK(running(), "status '%s'", status().c_str());
+			sleep_s(1);
+			toggle();
+			CHECK(status() == "Stopping", "status '%s'", status().c_str());
+		} else
+			CHECK(live_states({1}), "state '%s'", dest_state(1).c_str());
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		int r = reset_main_size(480, 272);
+		CHECK(r == OBS_VIDEO_CURRENTLY_ACTIVE, "code %d: this step tests nothing", r);
+		if (ended)
+			stop_and_wait();
+		const double took = seconds_of([&] { open_profile(("/made" + std::to_string(when + 1)).c_str()); });
+		CHECK(took < 2, "OBS's window waited %.2f s", took);
+		if (stopping) {
+			CHECK(status() == "Stopping. OBS keeps the video size of the profile before until this has ended", "status '%s'", status().c_str());
+			run_ui_tasks();
+			CHECK(g_resets_asked == 0, "OBS was asked %d times before the stop had ended", g_resets_asked);
+			silent.close();
+		}
+		CHECK(wait_until([] { return idle(); }, 15000), "status '%s'", status().c_str());
+		wait_until([] { run_ui_tasks(); return g_resets_asked > 0; }, 3000);
+		CHECK(g_resets_asked == 1 && g_reset_code == OBS_VIDEO_SUCCESS && main_size_is(480, 272), "asked %d times, code %d", g_resets_asked,
+		      g_reset_code);
+		nothing_left("after a new profile was made");
+		r1->stop();
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		g_resets_asked = 0;
+		// nothing runs: the size was set at once, and OBS is not asked again
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		r = reset_main_size(kMainW, kMainH);
+		CHECK(r == OBS_VIDEO_SUCCESS, "code %d", r);
+		open_profile("/profile1");
+		run_ui_tasks();
+		CHECK(g_resets_asked == 0, "OBS was asked %d times", g_resets_asked);
+	}
+
+	step("the profile is renamed while live: OBS copies its files and does not touch its video, and the stream goes on");
+	{
+		auto r1 = receiver("renamed.mkv");
+		clear_dests();
+		set_dest(1, true, r1->url(), "bench");
+		toggle();
+		CHECK(live_states({1}), "state '%s'", dest_state(1).c_str());
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		run("cp -r '" + g_dir + "/profile1' '" + g_dir + "/renamed'");
+		open_profile("/renamed");
+		sleep_s(4); // changes of the settings are applied after 2 s, and a session without destinations ends 3 s later
+		CHECK(running() && dest_state(1) == "Live" && debug().outputs == 1, "status '%s', state '%s'", status().c_str(), dest_state(1).c_str());
+		stop_and_wait();
+		run_ui_tasks();
+		CHECK(g_resets_asked == 0, "OBS was asked %d times", g_resets_asked);
+		nothing_left("after the profile was renamed");
+		open_profile("/profile1");
+		r1->stop();
+	}
+
+	step("the same with a [V] scene: the canvas goes on showing that scene");
+	{
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", true); });
+		obs_data_t *sd = obs_data_create();
+		obs_data_set_string(sd, "mode", "solid");
+		obs_data_set_int(sd, "color", 0xFFFF00FF); // magenta
+		obs_source_t *solid = obs_source_create("ntj_test_pattern", "renamed solid", sd, nullptr);
+		obs_data_release(sd);
+		obs_scene_t *vs = obs_scene_create("Program [V]");
+		obs_scene_add(vs, solid);
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+		auto r1 = receiver("renamedv.mkv");
+		clear_dests();
+		set_dest(1, true, r1->url(), "bench");
+		const auto started = std::chrono::steady_clock::now();
+		toggle();
+		CHECK(live_states({1}) && debug().canvases == 1, "state '%s'", dest_state(1).c_str());
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		run("cp -r '" + g_dir + "/profile1' '" + g_dir + "/renamedv'");
+		open_profile("/renamedv");
+		CHECK(obs_source_active(solid), "the [V] scene is not active any more");
+		CHECK(sent_beyond_now(started, 2), "the pictures after the event did not go out: the file cannot show them");
+		CHECK(running() && dest_state(1) == "Live", "status '%s', state '%s'", status().c_str(), dest_state(1).c_str());
+		stop_and_wait();
+		CHECK(!obs_source_active(solid), "the [V] scene stays active after the stop");
+		nothing_left("after the profile was renamed with a [V] scene");
+		r1->stop();
+		Probe p = probe(g_dir + "/renamedv.mkv");
+		Image a = grab(g_dir + "/renamedv.mkv", p.duration - 1.0, p);
+		IS_COLOR(a, 360, 100, 255, 0, 255);
+		IS_COLOR(a, 360, 640, 255, 0, 255);
+		open_profile("/profile1");
+		apply([](obs_data_t *d) { obs_data_set_bool(d, "use_vscenes", false); });
+		drop_scene(vs);
+		obs_source_release(solid);
+		fake_frontend_fire(OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED);
+	}
+
 	step("the video settings of OBS change while live");
 	{
 		auto r1 = receiver("reset.mkv");
@@ -2067,21 +2969,178 @@ int main(int argc, char **argv)
 		      "the settings are not in the profile folder");
 	}
 
-	step("OBS exits while live: everything is down at once, and the settings source is gone");
+	step("settings that cannot be written: the window and the log say so, and the next change tries again");
+	{
+		const std::string file = g_dir + "/profile1/ntj-vertical.json";
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Saved 1"); });
+		run("mkdir '" + file + ".tmp'"); // the file that is written first cannot be opened: also true for root
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Not saved 1"); });
+		CHECK(wait_until([] { return status().find("THE SETTINGS CANNOT BE SAVED") == 0; }, 3000), "status '%s'", status().c_str());
+		CHECK(log_contains("cannot save the settings"));
+		CHECK(run("cat '" + file + "'").find("Not saved 1") == std::string::npos, "the test could write the file");
+		// the old value again (also what Cancel does): the file holds exactly these values, so nothing is unsaved
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Saved 1"); });
+		CHECK(status().find("CANNOT BE SAVED") == std::string::npos, "status '%s'", status().c_str());
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Not saved 1"); });
+		CHECK(status().find("CANNOT BE SAVED") != std::string::npos, "status '%s'", status().c_str());
+		run("rmdir '" + file + ".tmp'");
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Saved 2"); });
+		CHECK(wait_until([] { return status().find("CANNOT BE SAVED") == std::string::npos; }, 3000), "status '%s'", status().c_str());
+		CHECK(run("cat '" + file + "'").find("Saved 2") != std::string::npos, "the settings are not in the file");
+	}
+
+	step("a disk that is full, with settings of less than 4 KB: the write fails only when the buffer is flushed");
+	{
+		const std::string file = g_dir + "/profile1/ntj-vertical.json";
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Good 1"); });
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Good 2"); });
+		const std::string good = run("cat '" + file + "'"), bak = run("cat '" + file + ".bak'");
+		CHECK(good.find("Good 2") != std::string::npos && bak.find("Good 1") != std::string::npos);
+		CHECK(good.size() > 100 && good.size() < 3900, "the settings are %zu bytes: this step tests nothing", good.size());
+		auto unsaved = [] { return status().find("THE SETTINGS CANNOT BE SAVED") == 0; };
+		// /dev/full takes the bytes of a write as long as they stay in the buffer
+		for (const char *name : {"Not saved 1", "Not saved 2"}) { // the second one would push the good settings out of the .bak
+			run("ln -sfn /dev/full '" + file + ".tmp'");
+			apply([&](obs_data_t *d) { obs_data_set_string(d, "dest3_name", name); });
+			CHECK(unsaved(), "status '%s'", status().c_str());
+			CHECK(run("head -c 8000 '" + file + "' 2>&1") == good, "the good settings were replaced by a file that was not written");
+			CHECK(run("head -c 8000 '" + file + ".bak' 2>&1") == bak, "the .bak was replaced after a write that failed");
+			CHECK(run("test -e '" + file + ".tmp' -o -L '" + file + ".tmp' && echo there") == "", "a part of the settings is left behind");
+			run("test -L '" + file + "' && cp /dev/null '" + file + ".x' && mv '" + file + ".x' '" + file + "'"); // if it failed: go on
+		}
+		// back to what the file holds: nothing is unsaved, whether there is room or not
+		run("ln -sfn /dev/full '" + file + ".tmp'");
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Good 2"); });
+		CHECK(!unsaved(), "the file holds these values, and the window says that they are not saved");
+		CHECK(run("head -c 8000 '" + file + "' 2>&1") == good);
+		run("mv '" + file + ".tmp' '" + g_dir + "/used'");
+
+		// the .bak cannot be replaced: nothing is changed
+		run("mv '" + file + ".bak' '" + g_dir + "/bak' && mkdir '" + file + ".bak' && touch '" + file + ".bak/x'");
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Not saved 3"); });
+		CHECK(unsaved(), "status '%s'", status().c_str());
+		CHECK(run("head -c 8000 '" + file + "' 2>&1") == good, "the good settings are gone");
+		run("mv '" + file + ".bak' '" + g_dir + "/bakdir'");
+
+		// a window that is already open: the text changes with its buttons, as the README says
+		obs_properties_t *props = obs_source_properties(g_picture);
+		auto shown = [&] { return std::string(obs_property_description(obs_properties_get(props, "status"))); };
+		CHECK(shown().find("CANNOT BE SAVED") != std::string::npos && shown().find("Refresh the state") != std::string::npos, "'%s'",
+		      shown().c_str());
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Saved 3"); });
+		CHECK(run("cat '" + file + "'").find("Saved 3") != std::string::npos, "the settings are not in the file");
+		obs_property_button_clicked(obs_properties_get(props, "refresh"), nullptr);
+		CHECK(shown().find("CANNOT BE SAVED") == std::string::npos, "'%s'", shown().c_str());
+		obs_properties_destroy(props);
+	}
+
+	step("the warning belongs to one profile: a window that still holds the settings of another one does not change it");
+	{
+		const std::string one = g_dir + "/profile1/ntj-vertical.json", two = g_dir + "/profile2/ntj-vertical.json";
+		auto unsaved = [] { return status().find("THE SETTINGS CANNOT BE SAVED") == 0; };
+		auto name = [](obs_source_t *src, const char *text) {
+			obs_data_t *d = obs_data_create();
+			obs_data_set_string(d, "dest3_name", text);
+			obs_source_update(src, d);
+			obs_data_release(d);
+		};
+		auto change_profile = [&](const char *dir) {
+			fake_frontend_set_profile_path((g_dir + dir).c_str());
+			fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_CHANGED);
+			fake_frontend_release_source();
+			g_picture = nullptr;
+			fake_frontend_menu(0);
+			g_picture = fake_frontend_opened_source();
+		};
+		obs_source_t *old_window = obs_source_get_ref(g_picture);
+		change_profile("/profile2");
+		CHECK(g_picture && g_picture != old_window);
+		run("mkdir '" + two + ".tmp'");
+		name(g_picture, "New profile");
+		CHECK(unsaved(), "status '%s'", status().c_str());
+		name(old_window, "Old window 1");
+		CHECK(run("cat '" + one + "'").find("Old window 1") != std::string::npos);
+		CHECK(unsaved(), "the write of the old window took the warning of the new profile away");
+		run("rmdir '" + two + ".tmp'");
+		name(g_picture, "New profile 2");
+		CHECK(!unsaved() && run("cat '" + two + "'").find("New profile 2") != std::string::npos, "status '%s'", status().c_str());
+		run("mkdir '" + one + ".tmp'");
+		name(old_window, "Old window 2");
+		CHECK(!unsaved(), "the failed write of the old window shows in the window of the new profile");
+		run("rmdir '" + one + ".tmp'");
+		obs_source_release(old_window);
+		change_profile("/profile1");
+		CHECK(g_picture != nullptr);
+
+		// The operator makes room and does not change a setting: what was not saved is tried again before it would be lost.
+		// The text says when that is.
+		name(g_picture, "Kept 1");
+		name(g_picture, "Kept 2");
+		const std::string good = run("cat '" + one + "'"), bak = run("cat '" + one + ".bak'");
+		CHECK(good.find("Kept 2") != std::string::npos && bak.find("Kept 1") != std::string::npos);
+		run("ln -sfn /dev/full '" + one + ".tmp'");
+		name(g_picture, "Before the profile changes");
+		CHECK(unsaved() && status().find("lost when the profile changes or OBS closes") != std::string::npos, "status '%s'", status().c_str());
+		change_profile("/profile2"); // there is room now (the test's stand-in for a full disk is gone after one write)
+		CHECK(run("cat '" + one + "'").find("Before the profile changes") != std::string::npos,
+		      "the settings that could not be saved are lost with the change of the profile");
+		CHECK(!unsaved(), "status '%s'", status().c_str());
+		CHECK(run("cat '" + two + "'").find("Before the profile changes") == std::string::npos, "they are in the file of another profile");
+		change_profile("/profile1");
+		CHECK(g_picture && !unsaved());
+
+		// no room until the end: the good file and its .bak stay as they were, and the log says that something is lost
+		const std::string good2 = run("cat '" + one + "'"), bak2 = run("cat '" + one + ".bak'");
+		CHECK(bak2 == good, "the .bak is not what was saved before");
+		run("mkdir '" + one + ".tmp'");
+		name(g_picture, "Lost");
+		CHECK(unsaved());
+		change_profile("/profile2");
+		CHECK(run("cat '" + one + "'") == good2 && run("cat '" + one + ".bak'") == bak2, "a write that failed changed the good files");
+		CHECK(log_contains("could not be saved and are lost"));
+		run("rmdir '" + one + ".tmp'");
+		change_profile("/profile1");
+
+		// OBS copies the folder of the profile when it renames or duplicates it; this is the event before that
+		run("mkdir '" + one + ".tmp'");
+		name(g_picture, "Before the copy");
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		CHECK(unsaved() && run("cat '" + one + "'") == good2);
+		run("rmdir '" + one + ".tmp'");
+		fake_frontend_fire(OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED);
+		CHECK(!unsaved() && run("cat '" + one + "'").find("Before the copy") != std::string::npos, "status '%s'", status().c_str());
+	}
+
+	step("OBS exits while live, and while a normal destination is inside its connect: everything is down, and the settings source is gone");
 	{
 		auto r1 = receiver("exit.mkv");
-		clear_dests();
-		set_dest(1, true, r1->url(), "bench");
-		toggle();
-		CHECK(live_states({1}));
+		SilentServer silent;
+		CHECK(silent.ok());
+		live_with_a_silent_normal_one(*r1, silent);
+		const std::string file = g_dir + "/profile1/ntj-vertical.json";
+		run("mkdir '" + file + ".tmp'");
+		apply([](obs_data_t *d) { obs_data_set_string(d, "dest3_name", "Before the exit"); });
+		CHECK(status().find("THE SETTINGS CANNOT BE SAVED") == 0, "status '%s'", status().c_str());
+		run("rmdir '" + file + ".tmp'"); // there is room again, and no setting is changed after that
 		g_picture = nullptr;
 		fake_frontend_release_source(); // OBS's window has closed
 		auto t0 = std::chrono::steady_clock::now();
 		exited = true;
+		int outputs_left = -1;
+		std::thread later([&] { // OBS has to wait for the connect attempt, but the vertical destination must not wait for it too
+			sleep_s(2);
+			outputs_left = debug().outputs;
+			silent.close();
+		});
 		fake_frontend_fire(OBS_FRONTEND_EVENT_EXIT);
 		double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 		std::printf("    the exit event took %.2f s\n", took);
 		CHECK(took < 8, "exit took %.1f s", took);
+		later.join();
+		g_load_fn(-1);
+		CHECK(outputs_left == 1, "outputs %d while OBS waited: the vertical destination was not stopped with the normal one", outputs_left);
+		CHECK(run("cat '" + file + "'").find("Before the exit") != std::string::npos,
+		      "the settings that could not be saved are lost with the end of OBS");
 		nothing_left("after exit");
 		r1->stop();
 		CHECK(probe(g_dir + "/exit.mkv").w == 720);

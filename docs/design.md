@@ -13,7 +13,7 @@ with x264 and OBS.
 |---|---|
 | Loaded, nothing sent, settings closed | no encoder, no canvas, no thread of ours, no timer, nothing per frame |
 | Vertical live (default, composed) | one callback on OBS's video thread that only copies a frame (target 0.2 to 0.3 ms; measured 0.26 to 0.42 with a main output of 1280 x 720), one thread of ours that scales and writes the picture (target about 2 ms at 1080 x 1920, measured 3.6 to 5.0), one encoder |
-| Vertical live, scenes ending in `[V]` (setting, off by default) | the sources of that scene are drawn once more every frame, and OBS reads the canvas back every frame |
+| Vertical live, scenes ending in `[V]` (setting, off by default) | the sources of that scene are drawn once more every frame, and OBS reads the canvas and its main picture back every frame (the main one is read back anyway while OBS's own stream uses x264). Not measured with a graphics card |
 | Each further destination | network and its send buffer only. Never another encoder |
 | Destinations of the normal picture | network only: they share the encoders of OBS's own stream |
 
@@ -102,7 +102,11 @@ When "Use scenes ending in [V]" is on and the program scene `Interview` has a sc
 drawn on a private canvas of the vertical size with a matrix that puts the 9:16 strip of the normal canvas on the
 whole vertical picture, so it is arranged in OBS's normal editor. The encoder is a texture encoder on that canvas.
 OBS draws every canvas on every frame at the main rate and reads it back every frame; the divisor only drops frames
-afterwards. So the cost is a second full drawing and 187 MB/s of readback at 1080 x 1920. The stills are not drawn on
+afterwards. So the cost is a second full drawing and 187 MB/s of readback at 1080 x 1920. On a PC that is too slow for it, the picture falls further and
+further behind (every picture is encoded, none is left out; the half rate exists only on the composed path): with software drawing on 2 shared
+processors only 4.6 s of video had gone out 15 s after the start. As long as the canvas exists, OBS's main video is
+held as well (see "Stopping"): with a texture encoder, or no stream, on OBS's side that is a second readback, of the main picture, as on the composed path.
+Not measured with a graphics card. The stills are not drawn on
 this path (scenes without a `[V]` scene show the program with black above and below). Known limit of the first
 version: the `[V]` scene is held active with `obs_source_inc_active` on the scene itself, which keeps its sources on
 while the stream runs.
@@ -119,7 +123,7 @@ Up to 8. Each has a type, a name, a server, a key, on or off and which picture i
 - **Vertical**: `rtmp_output` with the plugin's one video encoder. **Normal**: `rtmp_output` with the video and
   audio encoders of OBS's own stream (only when that stream is H.264 and AAC with one picture; the stream delay is
   copied). It starts after OBS's stream has started and ends with it.
-- Server and key are trimmed. A server with `@` or `#`, or one that contains the key, is refused (OBS writes the
+- Server and key are trimmed. A server with `@` (anywhere) or `#`, or one that contains the key, is refused (OBS writes the
   server address to its log), and so is a key that is a whole address (`://`). For Instagram, whose address is known,
   a `?` or anything behind `/rtmp/` is refused as well. A bad destination is marked and skipped; the others start.
 - **A key is never used twice.** A destination whose key (trimmed, without anything after a `?`) is the key of OBS's own
@@ -171,20 +175,60 @@ A control thread of ours (one per session, named `ntj-vert-ctl`) does what must 
 ### Stopping
 
 - Each output is stopped on a thread of its own, so a destination that hangs in its connect does not hold up the
-  others. An output that is still connecting is **force-stopped** (`obs_output_stop` does nothing then) with
-  reconnect switched off, and only released when it is no longer active.
+  others. This also holds for a whole stop that is asked for while only the normal destinations are being stopped (OBS's
+  stream has ended, "start and stop with OBS" is off): the state is "Stopping" at once, the control thread does nothing any more
+  (it would start the destinations of a new profile), and the vertical outputs begin to stop at that moment. The thread that
+  waits for the normal ones takes the rest down afterwards. For an output that is still connecting, reconnect is switched off, the
+  attempt ends, and only then the output is **force-stopped** (`obs_output_stop` does nothing before the output is active) and released.
+- **No stop, new start or release of an output while its connect thread runs.** The thread on which OBS connects detaches itself at
+  its end, and every stop and release during the connect joins it (`plugins/obs-outputs/rtmp-stream.c`, the same in OBS 32.1 and 33.0.3; its
+  sending thread does the same when a line breaks). A join of a thread that detaches itself is not allowed. With glibc on Linux the
+  join then reads the freed memory of that thread: OBS crashed there when several destinations stopped inside their
+  connect, and now and then with one. The threads library in OBS for Windows keeps that memory, so no crash is expected
+  there (read from its source, not tried). `ConnectWatch` in `session.cpp` therefore remembers when an attempt can be running (from the start
+  of the output, or from the end of the pause that the signal `reconnect` names) and which thread gave the signal that ended it,
+  and a stop waits until that thread has ended. It takes no longer than the join did. An attempt that never says how it ended is waited
+  for at most 3 minutes. Not covered: libobs itself stops all outputs of an encoder that fails, also one that is connecting at that moment.
 - Order: outputs, then wait until the encoder is idle, then the raw callback, the compose thread, the encoder, the
   video, the canvas. All before the EXIT event returns (libobs frees video and sound before modules unload).
 - OBS's stream ends without a "stopping" event when its server is lost, so both `STREAMING_STOPPING` and
   `STREAMING_STOPPED` end the normal destinations (and the vertical ones when "start and stop with OBS" is on). The
   encoder references of OBS's stream are released then, so that OBS can rebuild its encoders.
 - `PROFILE_CHANGING`: the raw callback is removed at once (OBS resets its video right after the event and refuses
-  while a raw callback is attached) and the outputs are force-stopped, because frames no longer come.
+  while a raw callback is attached), also when a stop is already under way, and the outputs are force-stopped, because
+  frames no longer come. The composed vertical picture has a video of its own, so nothing waits for its destinations. What
+  takes frames from OBS's video is waited for: the outputs of the **normal** picture, and with the `[V]` canvas the whole
+  session. The OBS window waits **5 s at most**. Most stops take less than a second; only a server that does not answer
+  takes longer. Then OBS's video is held (next point), OBS keeps the size of the profile before, the window says so, and
+  when the stop has ended the plugin asks OBS to apply the video settings of the profile (`obs_frontend_reset_video`).
+- **A new profile comes without `PROFILE_CHANGING`** (OBS 33): the list of profiles changes, OBS tries to reset its video, and only
+  then `PROFILE_CHANGED` comes. While the session uses that video, libobs refuses the reset. A `PROFILE_CHANGED` that was not
+  announced, for a profile without a settings file of the plugin, therefore ends the session, without a wait, and OBS is asked to
+  apply its video settings when the stop has ended (not if its reset did work: the signal `video_reset` tells that). A profile
+  that was renamed or duplicated has our file, OBS does not reset its video for it, and the session goes on:
+  the canvas of a `[V]` scene gets the drawing source of the new settings.
+- **OBS's main video is held while an output that takes frames from OBS could still start.** libobs does not see an output that is
+  still connecting (its encoder is idle), so `obs_reset_video` would free the video under it, and the connect attempt reads that
+  video when it succeeds late: a crash. An empty raw callback on the main video makes libobs refuse the reset, whoever asks
+  for it (a change of the profile, OBS's settings window). It copies nothing, but with a texture encoder OBS reads its picture back
+  during that time. How long it is attached:
+  - outputs of the **normal** picture: from the start of the stop until the last such output is gone (before that OBS's own
+    stream keeps the video in use);
+  - the canvas of the **`[V]` scenes**: from before the canvas is made until its outputs, its encoder and the canvas itself are
+    gone. A reset of the main video also closes the video of every canvas, and the signal for it comes only afterwards. A
+    destination can connect at any moment of the session (the first connect, a lost line, an encoder that failed), so there is no
+    time in between at which letting go would be safe. OBS's window therefore keeps the video settings locked for that whole time, up to
+    about a minute after Stop when a server does not answer.
+- **No new output of the normal picture is made while the old ones are being stopped** and the vertical picture goes on: it would get the
+  encoders of a stream that has ended and go on sending after it. A destination that is ticked or corrected then says "Waits for
+  OBS's stream" and starts with the next one.
 - `STREAMING_STARTED` during a running stop does not wait: it is noted and done when the stop has ended.
-- **Known limit:** an output that is inside a connect attempt cannot be interrupted (libobs joins its connect thread:
+- **Known limit:** an output that is inside a connect attempt cannot be interrupted (the stop waits for its end:
   up to 25 s for the connect and 30 s for each answer of the server). The session is torn down only after that, so a new
-  start is refused ("Still stopping") and, at exit or with the `[V]` canvas on a profile change, the OBS window waits.
-  Freeing the shared video earlier would let a late connect start capturing from freed memory.
+  start is refused ("Still stopping"). **At exit the OBS window waits for all of it, and that wait has no upper limit of
+  ours**: libobs frees the video and unloads the module right after, and it has no call that ends a connect attempt. On a
+  change of the profile it waits 5 s at most (see above), and when a new profile is made it does not wait. When OBS's stream ends during such a connect and the connect
+  succeeds after that, libobs (32 and 33) can keep about 200 bytes for ever (its list of paired encoders); harmless.
 
 ## Settings
 
@@ -196,6 +240,14 @@ graphics thread; a second private source draws the canvas path). So the window h
 - Order: destinations, stills, size and frame rate, zoom and position, then encoder and `[V]` scenes.
 - Stored in the folder of the OBS profile as `ntj-vertical.json`, next to OBS's own `service.json`, which holds
   OBS's stream key in the same way. Never in a scene collection, which people pass on. Keys never go to the log.
+- **A write that fails never touches the good file or its `.bak`.** The plugin writes `ntj-vertical.json.tmp` itself, looks at
+  the results of the write, the flush and the close, and only then replaces the settings (the ones before become the `.bak`).
+  `obs_data_save_json_safe` is not used: it does not look at the flush and the close, and on a full disk a file of less than
+  about 4 KB fails only there, so an empty file would replace the settings. A failed save is logged and shown in the status
+  line, and is tried again at the next change, before OBS copies the folder of a profile (rename, duplicate), when the profile has changed and when OBS
+  closes, always to the file of the profile it belongs to. When the last two fail as well, the values are lost; the log says so. The state belongs to one profile: a window that still holds the settings of
+  another profile saves to its own file and does not change it. OBS can change a text in an open window only through a button, so
+  the line is up to date when the window opens and after "Refresh the state", "Start" or "Stop".
 - **The settings are read on one thread only.** OBS's window writes the settings object (it frees and moves items while
   a key is typed) with no lock. The plugin builds a `Config` from it in the update of the settings source (the thread
   that changes a value) and keeps that copy under a small lock; every other thread (control, restart, teardown) reads

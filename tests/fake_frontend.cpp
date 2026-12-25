@@ -27,6 +27,7 @@ obs_service_t *g_service = nullptr;
 std::string g_opened_properties;
 obs_source_t *g_opened_source = nullptr;
 int g_opened_count = 0;
+void (*g_reset_video)(void) = nullptr;
 
 bool collect_scenes(void *param, obs_source_t *scene)
 {
@@ -129,7 +130,25 @@ void obs_frontend_open_source_properties(obs_source_t *source)
 		g_opened_source = obs_source_get_ref(source);
 }
 
+void obs_frontend_reset_video(void)
+{
+	void (*fn)(void);
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		fn = g_reset_video;
+	}
+	if (fn)
+		fn();
+}
+
 // ---- what the test calls
+
+// what OBS does when it applies the video settings of the profile
+void fake_frontend_set_reset_video(void (*fn)(void))
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_reset_video = fn;
+}
 
 void fake_frontend_fire(int event)
 {

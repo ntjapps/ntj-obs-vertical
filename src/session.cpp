@@ -13,6 +13,7 @@ extern "C" void os_set_thread_name(const char *name);
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -56,8 +57,11 @@ class Session;
 std::unique_ptr<Session> g_session;
 std::thread g_teardown;
 std::atomic<bool> g_teardown_running{false};
-std::atomic<bool> g_want_whole{false};
+std::mutex g_down_mx;      // "a teardown runs" and "it has to become a whole one" change together
+bool g_want_whole = false; // a whole stop was asked for while a teardown ran; guarded by g_down_mx
 std::atomic<bool> g_pending_start{false}; // OBS's stream started while a teardown still ran
+bool g_profile_announced = false; // PROFILE_CHANGING came, and PROFILE_CHANGED has not followed yet; guarded by g_ctl
+std::atomic<bool> g_reset_owed{false};    // OBS could not take the video settings of a new profile: ask it again after the stop
 std::atomic<bool> g_exiting{false};
 std::atomic<bool> g_restart_session{false};      // the vertical session ended on purpose to start again with x264
 std::atomic<bool> g_restart_needs_stream{false}; // ... and it followed OBS's stream, so that must still run
@@ -107,6 +111,97 @@ void lower_this_thread()
 	set_this_thread_low(true);
 }
 
+// A thread of OBS that has given us a signal, to find out later whether it has ended.
+class SignalThread {
+#ifdef _WIN32
+	DWORD id = GetCurrentThreadId();
+	std::shared_ptr<void> handle{OpenThread(SYNCHRONIZE, FALSE, id), [](HANDLE h) {
+					     if (h)
+						     CloseHandle(h);
+				     }};
+
+public:
+	bool is_this_thread() const { return id == GetCurrentThreadId(); }
+	bool ended() const { return handle && WaitForSingleObject(handle.get(), 0) == WAIT_OBJECT_0; }
+#else
+	pid_t id = (pid_t)syscall(SYS_gettid);
+
+public:
+	bool is_this_thread() const { return id == (pid_t)syscall(SYS_gettid); }
+	bool ended() const { return syscall(SYS_tgkill, getpid(), id, 0) != 0 && errno == ESRCH; } // signal 0: only asks
+#endif
+};
+
+// When it is safe to stop, start again or release an output. OBS connects on a thread of its own that DETACHES ITSELF at its
+// end, while every stop and release during a connect JOINS it (rtmp-stream.c in OBS 32 and 33: rtmp_stream_stop and
+// rtmp_stream_destroy against connect_thread; the thread that sends does the same when a line breaks). With glibc the join
+// then reads the memory of a thread that has freed itself: a crash. So nobody may be inside such a call when the thread ends.
+// OBS does not tell whether it is connecting, but every attempt ends with a signal on that thread, just before the thread ends.
+class ConnectWatch {
+	std::mutex mx;
+	int64_t attempt_from = 0; // from this moment on an attempt can be running; 0: none is
+	int64_t last_signal = 0;
+	std::vector<SignalThread> threads; // that gave a signal and may not have ended yet
+
+	// mx is held
+	bool threads_ended(int64_t now)
+	{
+		threads.erase(std::remove_if(threads.begin(), threads.end(),
+					     [](const SignalThread &t) { return t.is_this_thread() || t.ended(); }),
+			      threads.end());
+		// after an encoder error the signal can come from the thread of the encoder, which goes on: that is no reason to wait
+		if (now - last_signal > 2000000000LL)
+			threads.clear();
+		return threads.empty();
+	}
+
+public:
+	void attempt_at(int64_t ns)
+	{
+		std::lock_guard<std::mutex> lk(mx);
+		attempt_from = ns;
+	}
+	void no_attempt() { attempt_at(0); }
+	// First of all in the handler of every signal that ends an attempt or a line. next_attempt: OBS connects again by itself then.
+	void signalled(int64_t next_attempt = 0)
+	{
+		std::lock_guard<std::mutex> lk(mx);
+		last_signal = now_ns();
+		threads_ended(last_signal);
+		threads.emplace_back();
+		attempt_from = next_attempt;
+	}
+	// The threads that have said that they are done have ended. Milliseconds, 2 s at most.
+	void wait_threads()
+	{
+		for (;;) {
+			{
+				std::lock_guard<std::mutex> lk(mx);
+				if (threads_ended(now_ns()))
+					return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+	}
+	// The same, and no attempt is running or about to begin. It takes as long as OBS needs for the attempt, as the join in the
+	// stop always did (up to about a minute). The limit is only for an attempt that never says how it ended.
+	void wait_attempt()
+	{
+		const int64_t limit = now_ns() + 180000000000LL;
+		for (;;) {
+			{
+				std::lock_guard<std::mutex> lk(mx);
+				const int64_t now = now_ns();
+				// one that is due within 200 ms could begin while the stop is on its way
+				const bool none = !attempt_from || now < attempt_from - 200000000LL;
+				if ((none && threads_ended(now)) || now > limit)
+					return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+	}
+};
+
 enum Phase { P_NONE = 0, P_CONNECTING, P_LIVE, P_RECONNECT, P_ENDED };
 
 struct Dest {
@@ -114,6 +209,7 @@ struct Dest {
 	DestConfig cfg; // what the output runs with (or last ran with)
 	obs_service_t *service = nullptr;
 	obs_output_t *output = nullptr;
+	ConnectWatch connect;
 	std::atomic<int> phase{P_NONE};
 	std::atomic<bool> stop_wanted{false};
 	std::atomic<bool> restarting{false};  // we stopped it to start it again
@@ -223,6 +319,7 @@ void sig_starting(void *param, calldata_t *)
 void sig_start(void *param, calldata_t *)
 {
 	Dest *d = (Dest *)param;
+	d->connect.signalled();
 	if (d->stop_wanted)
 		return;
 	d->live_since_ns = now_ns();
@@ -231,9 +328,10 @@ void sig_start(void *param, calldata_t *)
 	d->counted_live = false;
 	set_dest(d, DestState::Connecting);
 }
-void sig_reconnect(void *param, calldata_t *)
+void sig_reconnect(void *param, calldata_t *cd)
 {
 	Dest *d = (Dest *)param;
+	d->connect.signalled(now_ns() + (int64_t)calldata_int(cd, "timeout_sec") * 1000000000LL);
 	if (d->stop_wanted)
 		return;
 	d->phase = P_RECONNECT;
@@ -244,6 +342,7 @@ void sig_reconnect(void *param, calldata_t *)
 void sig_stop(void *param, calldata_t *cd)
 {
 	Dest *d = (Dest *)param;
+	d->connect.signalled();
 	if (d->stop_wanted) { // the stop thread sets the final text
 		d->phase = P_NONE;
 		return;
@@ -349,6 +448,7 @@ public:
 	Stamp stills_stamp[3];
 	void note_still_stamps(const StillFiles &files);
 	std::atomic<bool> force_all{false}; // frames no longer come (profile change, exit): never wait for them
+	std::atomic<bool> video_was_reset{false}; // OBS could reset its video since this session began, or since its list of profiles changed
 	std::atomic<bool> shed{false};      // the PC is too slow: every second picture is left out (half the rate)
 
 	~Session();
@@ -361,7 +461,21 @@ public:
 	void refresh_stills();
 	void main_stream_started();
 	void teardown(bool whole);
+	void stop_rest();
 	void detach_raw();
+
+	// OBS's main video must stay while an output of the normal picture exists: a connect attempt that nobody can interrupt
+	// may still succeed, and then the encoder of OBS's stream takes frames from that video. libobs does not see such an
+	// output (its encoder is idle) and would free the video. An attached raw callback, empty, makes libobs refuse.
+	// A reset of the main video also frees the video of every canvas, so the canvas of the [V] scenes needs the same, and for
+	// its whole life (HoldCanvas): any of its outputs can connect, or connect again, at any time.
+	enum Hold { HoldStop = 1, HoldProfile = 2, HoldCanvas = 4, HoldAll = 7 };
+	void hold_main(int why);
+	void use_new_picture();
+	void let_main_go(int why);
+	bool has_normal_outputs() const { return normal_outputs > 0; }
+	// this session is ending, and nothing of it takes frames from OBS's main video now or later (composed path)
+	bool done_with_main() const { return stops_begun && !has_normal_outputs(); }
 
 private:
 	std::mutex dmx; // the destinations: control thread, teardown, start_normal_dests
@@ -372,6 +486,9 @@ private:
 	std::shared_ptr<Composer> composer;
 	std::mutex raw_mx;
 	bool raw_attached = false;
+	int main_held = 0;                  // Hold; guarded by raw_mx
+	std::atomic<int> normal_outputs{0}; // outputs with the encoders of OBS's stream
+	std::atomic<bool> stops_begun{false}; // the whole teardown runs: no output is made any more
 	bool prio_connected = false;
 	bool convert_to_nv12 = false;
 	obs_canvas_t *canvas = nullptr;
@@ -381,6 +498,7 @@ private:
 	obs_encoder_t *main_venc = nullptr, *main_aenc = nullptr;
 	uint32_t main_delay = 0;
 	std::string main_err;
+	bool normal_closing = false; // the normal destinations are being stopped, the session goes on; guarded by dmx
 
 	std::thread stills_thread;
 	std::mutex stills_mx;
@@ -480,6 +598,7 @@ private:
 	void publish();
 	static void raw_cb(void *param, video_data *frame);
 	static void prio_cb(void *param, video_data *frame);
+	static void hold_cb(void *, video_data *) {}
 };
 
 void Session::prio_cb(void *param, video_data *)
@@ -667,6 +786,7 @@ bool Session::build_video(const std::string &id, std::string &err)
 		cv.base_height = cv.output_height = (uint32_t)size.h;
 		if (cv.output_format != VIDEO_FORMAT_NV12 && cv.output_format != VIDEO_FORMAT_I420)
 			cv.output_format = VIDEO_FORMAT_NV12;
+		hold_main(HoldCanvas); // until release_video has taken the canvas away
 		canvas = obs_canvas_create_private("ntj vertical", &cv, EPHEMERAL | ACTIVATE);
 		if (!canvas) {
 			err = "OBS could not make the canvas for the vertical picture";
@@ -753,6 +873,25 @@ void Session::detach_raw()
 	}
 }
 
+void Session::hold_main(int why)
+{
+	std::lock_guard<std::mutex> lk(raw_mx);
+	// it copies nothing and is called for one picture in many: only that it is there counts
+	if (!main_held)
+		obs_add_raw_video_callback2(nullptr, 1u << 16, &Session::hold_cb, this);
+	main_held |= why;
+}
+
+void Session::let_main_go(int why)
+{
+	std::lock_guard<std::mutex> lk(raw_mx);
+	if (!main_held)
+		return;
+	main_held &= ~why;
+	if (!main_held)
+		obs_remove_raw_video_callback(&Session::hold_cb, this);
+}
+
 // The order matters: the outputs are gone, the encoder has let go of the video, then the callback, the
 // thread and the video.
 void Session::release_video()
@@ -795,6 +934,7 @@ void Session::release_video()
 		canvas = nullptr;
 		g_debug_canvases--;
 	}
+	let_main_go(HoldCanvas); // the outputs, the encoder and the canvas are gone
 	if (aenc) {
 		if (aenc_own)
 			g_debug_encoders--;
@@ -864,6 +1004,8 @@ bool Session::make_output(Dest &d, std::string &err)
 		return false;
 	}
 	g_debug_outputs++;
+	if (!d.cfg.vertical)
+		normal_outputs++;
 	d.stop_wanted = false;
 	d.restarting = false;
 	d.retry_wanted = false;
@@ -895,12 +1037,15 @@ bool Session::make_output(Dest &d, std::string &err)
 
 bool Session::start_output(Dest &d)
 {
+	d.connect.wait_threads(); // the last thread of the output that ends now would take the new one for itself
 	episodes.started(d.index);
 	set_dest(&d, DestState::Connecting);
 	d.phase = P_CONNECTING;
 	d.live_since_ns = 0;
+	d.connect.attempt_at(now_ns() + (int64_t)obs_output_get_delay(d.output) * 1000000000LL);
 	if (obs_output_start(d.output))
 		return true;
+	d.connect.no_attempt();
 	const char *e = obs_output_get_last_error(d.output);
 	std::string text = redact(e && *e ? e : "The output could not start", {d.cfg.key});
 	set_dest(&d, DestState::Failed, text);
@@ -908,14 +1053,15 @@ bool Session::start_output(Dest &d)
 	return false;
 }
 
-// Never from a signal. The output may still be connecting: then only a forced stop works (it waits for
-// the connect), and a late connection must not start a reconnect behind it.
+// Never from a signal. The output may still be connecting. OBS cannot interrupt that, and a stop meanwhile can crash (see
+// ConnectWatch), so the attempt has to end first; a late connection must not start a reconnect behind it.
 void Session::stop_thread(Dest *d)
 {
 	os_set_thread_name("ntj-vert-stop");
 	obs_output_t *o = d->output;
 	if (o) {
 		obs_output_set_reconnect_settings(o, 0, 0);
+		d->connect.wait_attempt();
 		const bool graceful = !force_all && d->phase == P_LIVE && obs_output_active(o) &&
 				      !obs_output_reconnecting(o);
 		const auto limit = std::chrono::seconds(6) + std::chrono::milliseconds(obs_output_get_delay(o) * 1000ull);
@@ -928,7 +1074,8 @@ void Session::stop_thread(Dest *d)
 		for (;;) {
 			if (!obs_output_active(o) && !obs_output_reconnecting(o))
 				break;
-			if (Clock::now() > deadline) {
+			// force_all can also come while we say goodbye: the pictures that it waits for no longer come
+			if (Clock::now() > deadline || (!forced && force_all)) {
 				if (forced)
 					break;
 				obs_output_force_stop(o);
@@ -959,6 +1106,7 @@ void Session::begin_stop(Dest &d)
 void Session::release_dest(Dest &d)
 {
 	if (d.output) {
+		d.connect.wait_threads();
 		signal_handler_t *sh = obs_output_get_signal_handler(d.output);
 		signal_handler_disconnect(sh, "starting", sig_starting, &d);
 		signal_handler_disconnect(sh, "start", sig_start, &d);
@@ -968,6 +1116,8 @@ void Session::release_dest(Dest &d)
 		obs_output_release(d.output);
 		d.output = nullptr;
 		g_debug_outputs--;
+		if (!d.cfg.vertical)
+			normal_outputs--;
 	}
 	if (d.service) {
 		obs_service_release(d.service);
@@ -1034,6 +1184,7 @@ bool Session::start_new(Dest &d, const DestConfig &c)
 	take_config(d, c);
 	d.guard_stopped = false;
 	d.stop_note.clear();
+	d.later_note = nullptr;
 	std::string e = check_destination(c.type, c.server, c.key);
 	if (e.empty())
 		e = conflict_text(d.index, c);
@@ -1047,6 +1198,12 @@ bool Session::start_new(Dest &d, const DestConfig &c)
 			return false;
 		}
 	} else {
+		// OBS's stream has ended, and its encoders are kept only until the outputs that use them are gone: a new output
+		// would send on with them after the stream. The next start of OBS's stream starts this destination.
+		if (normal_closing) {
+			set_dest_index(d.index, DestState::Waiting);
+			return false;
+		}
 		if (!normal_started) {
 			if (!get_main_encoders()) {
 				set_dest_index(d.index, main_err.empty() ? DestState::Waiting : DestState::Failed, main_err);
@@ -1519,6 +1676,7 @@ void Session::check_dest(Dest &d)
 			     (unsigned long long)(own_video ? video_output_get_skipped_frames(own_video) : 0),
 			     (unsigned long long)obs_output_get_total_bytes(o));
 			d.restarting = true;
+			d.connect.wait_threads();
 			obs_output_force_stop(o);
 		}
 		return;
@@ -1915,8 +2073,10 @@ void Session::teardown(bool whole)
 	std::vector<Dest *> sel;
 	{
 		std::lock_guard<std::mutex> lk(dmx);
-		if (!whole)
+		if (!whole) {
 			normal_started = false;
+			normal_closing = true; // what exists now is in sel; nothing is added until it is gone
+		}
 		for (Dest &d : ds) {
 			if ((d.output || d.worker.joinable()) && (whole || !d.cfg.vertical)) {
 				d.owned_by_teardown = true;
@@ -1930,33 +2090,63 @@ void Session::teardown(bool whole)
 				begin_stop(*d);
 			}
 		}
+		if (has_normal_outputs())
+			hold_main(HoldStop);
+		if (whole) // a whole stop that was asked for before this got the lock has set it already
+			stops_begun = true;
 	}
 	for (Dest *d : sel) {
 		if (d->worker.joinable())
 			d->worker.join();
 	}
 	for (Dest *d : sel) {
+		d->later_note = nullptr; // it was for the stop that has just ended
 		d->stop_wanted = false;
 		d->owned_by_teardown = false;
 	}
 	if (!whole) {
-		// the encoders of OBS's stream are only kept as long as they are used
+		// the encoders of OBS's stream are only kept as long as they are used. The control thread is still running, and it
+		// reads them under dmx.
+		std::lock_guard<std::mutex> lk(dmx);
 		release_main();
+		if (!has_normal_outputs())
+			let_main_go(HoldStop);
+		normal_closing = false;
 		return;
 	}
 	release_video();
 	release_main();
+	let_main_go(HoldAll);
 	picture_set_mode(PicMode::Idle);
 	mode = Mode::Idle;
 	std::lock_guard<std::mutex> lk(g_st);
 	g_info.mode = Mode::Idle;
 	g_info.notice.clear();
+	g_info.stop_note.clear();
 	g_info.error = end_reason;
 	for (int i = 0; i < kMaxDestinations; i++) {
 		// a Failed destination and a Stopped one that carries a reason keep it: that text is all the operator has
 		if (g_dest[i].state != DestState::Failed && !(g_dest[i].state == DestState::Stopped && !g_dest[i].error.empty()))
 			g_dest[i].state = DestState::Off;
 	}
+}
+
+// A whole stop is asked for while teardown(false) waits for the normal destinations, which can take a minute. Everything
+// else begins to stop now and not after that; teardown(true) waits for it later. mode is no longer Running, so the control
+// thread starts nothing behind it.
+void Session::stop_rest()
+{
+	std::lock_guard<std::mutex> lk(dmx);
+	for (Dest &d : ds) {
+		d.restart_pending = false;
+		if (d.output && !d.stop_wanted) {
+			d.stop_note.clear();
+			begin_stop(d);
+		}
+	}
+	if (has_normal_outputs())
+		hold_main(HoldStop);
+	stops_begun = true;
 }
 
 void Session::release_all()
@@ -1969,6 +2159,7 @@ void Session::release_all()
 	}
 	release_video();
 	release_main();
+	let_main_go(HoldAll);
 }
 
 // ------------------------------------------------------------------ control
@@ -2020,16 +2211,40 @@ void spawn_restart()
 	});
 }
 
+// On the UI thread. OBS refuses by itself when something is using its video again.
+void reset_video_task(void *)
+{
+	if (g_exiting)
+		return;
+	logf(LOG_INFO, "asking OBS to apply the video settings of the profile now");
+	obs_frontend_reset_video();
+}
+
 void spawn_teardown(bool whole)
 {
-	if (whole)
-		g_want_whole = true;
-	if (g_teardown_running)
-		return;
+	{
+		std::lock_guard<std::mutex> lk(g_down_mx);
+		if (g_teardown_running) {
+			// The running one sees it before it says that it has ended. When that one is a whole one, mode is not Running.
+			if (whole && g_session->mode == Mode::Running) {
+				g_want_whole = true;
+				g_session->mode = Mode::Stopping;
+				{
+					std::lock_guard<std::mutex> st(g_st);
+					g_info.mode = Mode::Stopping;
+				}
+				g_session->stop_rest();
+			}
+			return;
+		}
+		g_want_whole = false;
+		g_teardown_running = true;
+	}
 	if (g_teardown.joinable())
 		g_teardown.join();
-	g_teardown_running = true;
 	Session *s = g_session.get();
+	if (s->has_normal_outputs()) // on this thread: when OBS's stream ends that is the one that could reset the video next
+		s->hold_main(Session::HoldStop);
 	if (whole)
 		s->mode = Mode::Stopping;
 	{
@@ -2039,14 +2254,19 @@ void spawn_teardown(bool whole)
 	}
 	g_teardown = std::thread([s, whole] {
 		os_set_thread_name("ntj-vert-down");
-		s->teardown(whole);
-		if (g_want_whole.exchange(false) && !whole) {
-			s->mode = Mode::Stopping;
-			s->teardown(true);
-		} else if (whole) {
+		for (bool all = whole;;) {
+			s->teardown(all);
+			std::lock_guard<std::mutex> lk(g_down_mx);
+			const bool again = g_want_whole && !all;
 			g_want_whole = false;
+			if (!again) {
+				g_teardown_running = false;
+				break;
+			}
+			all = true;
 		}
-		g_teardown_running = false;
+		if (g_reset_owed.exchange(false) && !g_exiting)
+			obs_queue_task(OBS_TASK_UI, reset_video_task, nullptr, false);
 		// OBS's stream started while we were stopping: do what that start asks for now
 		// the restart of the session comes first: it takes OBS's stream into account itself, and a flag that
 		// stays set would start the vertical session again at some later stop
@@ -2116,19 +2336,98 @@ void stop_locked(const std::string &why)
 	spawn_teardown(true);
 }
 
+// picture_reload has made a new settings source, and the canvas still draws with the one before it. On the UI thread, g_ctl held.
+void Session::use_new_picture()
+{
+	if (!canvas)
+		return;
+	picture_set_mode(PicMode::Canvas);
+	picture_refresh_vscene();
+	obs_canvas_set_channel(canvas, 0, picture_draw_source());
+}
+
+// OBS is about to reset its video, and refuses while our callback is attached: let go of it now, also when a stop is
+// already under way (a destination inside its connect attempt can keep that stop waiting for a minute).
+void let_go_of_video_locked()
+{
+	if (!g_session)
+		return;
+	g_session->force_all = true;
+	g_session->detach_raw();
+}
+
 // Waits for the stop. force: frames no longer come (profile change, exit), so a graceful stop would hang.
 void stop_sync_locked(bool force)
 {
 	g_restart_session = false;
-	if (g_session && force) {
-		g_session->force_all = true;
-		g_session->detach_raw();
-	}
+	if (force)
+		let_go_of_video_locked();
+	if (g_teardown_running && g_session && g_session->mode == Mode::Running)
+		spawn_teardown(true); // only the normal destinations are being stopped: the others do not wait for them
 	wait_teardown();
 	if (g_session && g_session->mode != Mode::Idle)
 		g_session->teardown(true);
 	g_session.reset();
 	g_teardown_running = false;
+}
+
+// OBS is about to change the profile and resets its video right after this event. What of ours can still take frames from
+// that video, now or after a late connect, has to be gone by then: the outputs of the normal picture, and the canvas of the
+// [V] scenes. The outputs of the composed picture take them from a video of our own and are not waited for.
+// A connect attempt cannot be interrupted, so the wait has an end: after it the video is held, OBS keeps its old size, and
+// it is asked to take the new one when the stop has ended.
+constexpr int kProfileWaitS = 5;
+void profile_changing_locked()
+{
+	g_restart_session = false; // a vertical session that is made again would be torn down by the reset
+	reap();
+	if (!g_session)
+		return;
+	Session *s = g_session.get();
+	s->hold_main(Session::HoldProfile);
+	let_go_of_video_locked(); // frames no longer come
+	if (s->mode == Mode::Running)
+		stop_locked("the profile changes");
+	auto done = [s] { return !g_teardown_running || (s->path != Path::Canvas && s->done_with_main()); };
+	const auto deadline = Clock::now() + std::chrono::seconds(kProfileWaitS);
+	while (!done() && Clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	if (!done()) {
+		g_reset_owed = true;
+		if (!done()) { // the end of the stop is still to come: it lets go of the video and asks OBS
+			logf(LOG_WARNING, "a server has not answered for %d s: OBS keeps its video settings until the stop has ended",
+			     kProfileWaitS);
+			std::lock_guard<std::mutex> lk(g_st);
+			g_info.stop_note = "A server does not answer. OBS keeps the video size of the profile before until this has ended";
+			return;
+		}
+		g_reset_owed = false;
+	}
+	s->let_main_go(Session::HoldAll);
+	reap();
+}
+
+// A NEW profile: OBS sends no PROFILE_CHANGING, and has already tried to reset its video when PROFILE_CHANGED comes. While
+// the session used that video, libobs refused. The new profile has no destinations, so the session ends, and OBS is asked
+// again after that. True: ask OBS now, but only when g_ctl is free: OBS resets its video on this thread at once, and the
+// signal of that (on_video_reset) takes g_ctl.
+bool profile_created_locked()
+{
+	if (!g_session)
+		return false;
+	g_restart_session = false;
+	if (!g_session->video_was_reset)
+		g_reset_owed = true; // before the stop: its end looks at it
+	stop_locked("a new profile was made");
+	if (g_teardown_running) {
+		if (g_reset_owed) {
+			std::lock_guard<std::mutex> lk(g_st);
+			g_info.stop_note = "OBS keeps the video size of the profile before until this has ended";
+		}
+		return false;
+	}
+	wait_teardown(); // it says that it has ended just before it looks at g_reset_owed
+	return g_reset_owed.exchange(false);
 }
 
 bool request_end(const std::string &why, bool restart)
@@ -2183,9 +2482,10 @@ void on_hotkey(void *, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 void on_video_reset(void *, calldata_t *)
 {
 	std::lock_guard<std::mutex> lk(g_ctl);
+	if (g_session)
+		g_session->video_was_reset = true;
+	let_go_of_video_locked();
 	if (g_session && g_session->mode == Mode::Running) {
-		g_session->force_all = true;
-		g_session->detach_raw();
 		g_restart_session = false;
 		stop_locked("the video settings of OBS changed");
 	}
@@ -2349,21 +2649,36 @@ void session_on_event(enum obs_frontend_event event)
 	}
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGING: {
 		std::lock_guard<std::mutex> lk(g_ctl);
-		g_restart_session = false; // a vertical session that is made again would be torn down by the reset
-		if (!g_session || g_session->mode != Mode::Running)
-			break;
-		// OBS resets its video right after this event: let go of it now, and stop without frames
-		g_session->force_all = true;
-		g_session->detach_raw();
-		if (g_session->path == Path::Canvas)
-			stop_sync_locked(true); // the encoder on the canvas would block the reset
-		else
-			stop_locked("the profile changes");
+		g_profile_announced = true;
+		profile_changing_locked();
 		break;
 	}
-	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
-		picture_reload();
+	case OBS_FRONTEND_EVENT_PROFILE_LIST_CHANGED: {
+		picture_save_again();
+		// a new profile, a copy or a rename: OBS makes it, sends this, switches to it and then sends PROFILE_CHANGED only
+		std::lock_guard<std::mutex> lk(g_ctl);
+		g_profile_announced = false;
+		reap(); // a session that has ended does not count any more
+		if (g_session)
+			g_session->video_was_reset = false;
 		break;
+	}
+	case OBS_FRONTEND_EVENT_PROFILE_CHANGED: {
+		bool ask_obs = false;
+		{
+			std::lock_guard<std::mutex> lk(g_ctl);
+			// A copied or renamed profile has our settings file: OBS does not touch its video then, and the session goes on.
+			if (!g_profile_announced && !picture_profile_has_file())
+				ask_obs = profile_created_locked();
+			g_profile_announced = false;
+			picture_reload(); // under g_ctl: a session that is just being started again uses the drawing source
+			if (g_session && g_session->mode == Mode::Running)
+				g_session->use_new_picture(); // the profile was renamed or copied
+		}
+		if (ask_obs)
+			reset_video_task(nullptr);
+		break;
+	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
 		picture_release_vscene();
 		break;

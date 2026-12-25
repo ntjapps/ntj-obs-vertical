@@ -60,6 +60,9 @@ bool picture_has_vscenes();
 enum class PicMode { Idle, Canvas, Compose };
 void picture_set_mode(PicMode mode);
 void picture_reload();
+// Writes settings that could not be written before, if there are any. UI thread.
+void picture_save_again();
+bool picture_profile_has_file();
 void register_picture_source();
 void picture_open_settings();
 std::vector<std::string> frontend_scene_names();

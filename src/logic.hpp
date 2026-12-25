@@ -110,6 +110,7 @@ struct SessionInfo {
 	Size size;
 	double fps = 0;
 	std::string error;
+	std::string stop_note; // shown while it stops: why that takes long, and what waits for it
 };
 std::string session_text(const SessionInfo &s);
 
