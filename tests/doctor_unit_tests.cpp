@@ -32,6 +32,7 @@ static DoctorInput base()
 	return in;
 }
 
+static nd::Section g_kept; // find() points into its section, so a section made only for it has to stay
 static const nd::Workload *find(const nd::Section &s, nd::Kind k)
 {
 	for (const auto &w : s.workloads)
@@ -39,6 +40,7 @@ static const nd::Workload *find(const nd::Section &s, nd::Kind k)
 			return &w;
 	return nullptr;
 }
+static const nd::Workload *find(nd::Section &&, nd::Kind) = delete;
 
 static bool has_note(const nd::Section &s, nd::Level level, const char *text)
 {
@@ -126,7 +128,7 @@ static void sizes_rates_bitrate()
 
 	in = base();
 	in.fps = "60"; // wanted 60, OBS at 60
-	e = find(build_doctor_section(in), nd::Kind::Encode);
+	e = find(g_kept = build_doctor_section(in), nd::Kind::Encode);
 	nd::Section s60 = build_doctor_section(in);
 	e = find(s60, nd::Kind::Encode);
 	CHECK(e && std::fabs(e->fps - 60) < 0.01);
@@ -153,7 +155,7 @@ static void sizes_rates_bitrate()
 	in = base();
 	in.x264_preset = "veryfast";
 	in.x264_threads = 2;
-	e = find(build_doctor_section(in), nd::Kind::Encode);
+	e = find(g_kept = build_doctor_section(in), nd::Kind::Encode);
 	CHECK(e && e->preset == "veryfast" && e->threads == 2);
 }
 
@@ -176,7 +178,7 @@ static void encoder_choice()
 	CHECK(e && e->encoder == nd::Encoder::Amf && e->preset == "speed");
 	CHECK(has_note(s, nd::Level::Advice, "Automatic does not use 'Intel Quick Sync' again until OBS is closed"));
 	in.live.bad_encoders = {"obs_qsv11_soft_v2", "h264_fallback_amf"};
-	e = find(build_doctor_section(in), nd::Kind::Encode);
+	e = find(g_kept = build_doctor_section(in), nd::Kind::Encode);
 	CHECK(e && e->encoder == nd::Encoder::X264);
 
 	// chosen by hand: nothing else is tried, so the doctor must count "none" as the way out
@@ -196,7 +198,7 @@ static void encoder_choice()
 	CHECK(has_note(s, nd::Level::Warning, "(Intel Quick Sync) is not in this OBS"));
 	// x264 by hand has nothing to fall back from
 	in.encoder = "x264";
-	e = find(build_doctor_section(in), nd::Kind::Encode);
+	e = find(g_kept = build_doctor_section(in), nd::Kind::Encode);
 	CHECK(e && e->encoder == nd::Encoder::X264 && !e->no_fallback);
 
 	// NVENC by hand takes no pictures from memory: with no [V] scene it does not start
@@ -347,7 +349,7 @@ static void normal_destinations()
 	CHECK(e && e->active);
 	// all vertical destinations failed but the session still holds the encoder: it still costs the processor
 	in.live.dest[0] = DestState::Failed;
-	e = find(build_doctor_section(in), nd::Kind::Encode);
+	e = find(g_kept = build_doctor_section(in), nd::Kind::Encode);
 	CHECK(e && e->active);
 }
 
