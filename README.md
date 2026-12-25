@@ -1,8 +1,8 @@
 # ntj-obs-vertical
 
-A plugin for OBS Studio on Windows. It makes an upright picture (9:16, for phones) from your normal OBS picture and streams it to YouTube, Instagram and other places at the same time.
+A plugin for OBS Studio on Windows, Linux and macOS. It makes an upright picture (9:16, for phones) from your normal OBS picture and streams it to YouTube, Instagram and other places at the same time.
 
-**State: version 0.1.0, first version.** It was built and tested on Linux and, in part, in Wine. It has not been tried in OBS on a real Windows PC or with a graphics card, and the tests never sent anything to the real YouTube or Instagram servers. Do a test stream before you use it in a service. Details: [What was tested](#what-was-tested).
+**State: version 0.1.2, an early version.** Test machines without a graphics card start the real OBS with it on Windows, Ubuntu and macOS, and it is tested in depth on Linux. It has not been used on a real streaming PC or Mac or with a graphics card, and the tests never sent anything to the real YouTube or Instagram servers. Do a test stream before you use it in a service. Details: [What was tested](#what-was-tested).
 
 **Your stream keys are stored as readable text** in the folder of the OBS profile, and they stay there after you uninstall the plugin. Look for a key in an OBS log before you share the log. Read [Stream keys: keep them safe](#stream-keys-keep-them-safe) once.
 
@@ -44,7 +44,15 @@ What it does not do:
 
 ## What you need
 
-- **Windows, 64 bit, with OBS Studio 33.0 or later**, and the right to install programs (administrator). The plugin is built against OBS 33.0.3, and OBS refuses plugins that were built for a newer version than its own.
+- **OBS Studio on one of these systems.** OBS refuses plugins that were built for a newer version than its own.
+
+  | System | OBS Studio | Also needed |
+  |---|---|---|
+  | Windows, 64 bit | 33.0 or later | The right to install programs (administrator) |
+  | Ubuntu 26.04, 64 bit (x86_64) | 32.1 from Ubuntu, or 33.0 from the OBS project's own `.deb` | The right to install programs (`sudo`), or use the `.tar.gz` |
+  | macOS 13 or later, Apple Silicon or Intel | 33.0 or later | Nothing |
+
+  On Linux only Ubuntu 26.04 was tried. Ubuntu 24.04 has OBS 30, which is too old. **OBS from Flathub (Flatpak) is not supported**: it brings its own system libraries and its own Qt, and nobody has tried the plugin there.
 - **A stream key for each destination.** YouTube needs a second key for the vertical stream, not the one that OBS uses already. Instagram and TikTok give a stream key only to some accounts (checked on 2026-12-24; platforms change their rules).
 - **Enough upload.** Add all streams together: OBS's own stream, about 6.1 Mbps for each vertical destination at 1080x1920, or about 3.6 Mbps at 720x1280 (the normal settings, with sound at 128 kbps). If OBS's own stream (H.264 with AAC) is already running when the vertical stream starts, the vertical stream takes its sound from there, so that sound bit rate counts instead. Leave room to spare.
 - **Enough processor.** A graphics card is not needed. On a PC with 2 cores and no usable graphics card, 1080x1920 does not fit next to OBS's own stream; use 720x1280 there. See [Resource use and delay](#resource-use-and-delay).
@@ -53,38 +61,78 @@ What it does not do:
 
 ### 1. Download
 
-Open the [Releases](../../releases) page of this repository. If the page is empty, there is no finished release yet. A release has three files:
+Open the [Releases](../../releases) page of this repository. If the page is empty, there is no finished release yet. A release has these files:
 
-- `ntj-obs-vertical-<version>-windows-x64-installer.exe`: the installer. Most people want this one.
-- `ntj-obs-vertical-<version>-windows-x64.zip`: for a portable OBS.
-- `ntj-obs-vertical-<version>-SHA256SUMS.txt`: the check numbers (SHA-256) of the two files above. With them you can see that a download is complete and unchanged. The version stays 0.1.0 for every build, so the check number is also what tells two installers with the same name apart.
+| File | For |
+|---|---|
+| `ntj-obs-vertical-<version>-windows-x64-installer.exe` | Windows. Most people want this one. |
+| `ntj-obs-vertical-<version>-windows-x64.zip` | A portable OBS on Windows |
+| `ntj-obs-vertical-<version>-linux-x86_64.deb` | Ubuntu |
+| `ntj-obs-vertical-<version>-linux-x86_64.tar.gz` | Ubuntu, for one user, without `sudo` |
+| `ntj-obs-vertical-<version>-macos-universal.pkg` | macOS, Apple Silicon and Intel in one file |
+| `ntj-obs-vertical-<version>-SHA256SUMS.txt` | The check numbers (SHA-256) of all files above. With them you can see that a download is complete and unchanged. |
+
+Two test builds of the same version have the same file names. The check number tells them apart.
 
 There can also be a **test build** on the [Actions](../../actions) page: workflow "release", an entry with a green tick, "Artifacts" at the bottom, name `ntj-obs-vertical-<version>-<commit>`. You must be signed in to GitHub. GitHub deletes it after 1 day.
 
 ### 2. Install the plugin
 
+**Windows**
+
 1. Close OBS.
 2. Run the installer. Windows asks for administrator rights. It can also warn about an unknown publisher, because the installer is not signed. Choose "More info", then "Run anyway".
 3. Start OBS.
+
+**Ubuntu**
+
+1. Close OBS.
+2. Open a terminal in the folder of the download and run `sudo apt install ./ntj-obs-vertical-<version>-linux-x86_64.deb`.
+3. Start OBS.
+
+Without `sudo`, for your user only: unpack the `.tar.gz` into OBS's own folder for plugins instead.
+
+```
+mkdir -p ~/.config/obs-studio/plugins
+tar -xzf ntj-obs-vertical-<version>-linux-x86_64.tar.gz -C ~/.config/obs-studio/plugins
+```
+
+Use one of the two ways, not both.
+
+**macOS**
+
+1. Quit OBS.
+2. Open the `.pkg`. **macOS stops it the first time**, because this project has no paid Apple developer certificate: the plugin is not checked by Apple ("notarized"), and macOS cannot say who made it. Compare the check number first (`shasum -a 256 <file>`).
+3. If you trust it, open System Settings, Privacy & Security, scroll down to the message about the file and choose "Open Anyway". macOS asks for your password.
+4. Open the `.pkg` again and follow the installer. It installs for you only, not for other users of the Mac.
+5. Start OBS.
+
+OBS itself loads the plugin without another question.
 
 ### 3. Check that OBS has loaded it
 
 The Tools menu of OBS now has **"NTJ Vertical settings"** and **"NTJ Vertical start / stop"**, and the Docks menu has **"NTJ Vertical"** ([the side panel](#the-side-panel)). In the log (Help, Log Files) there is this line:
 
 ```
-[ntj-obs-vertical] version 0.1.0 loaded
+[ntj-obs-vertical] version 0.1.2 loaded
 ```
 
 ### Update
 
-Close OBS and run the newer installer over the old one. Your settings and keys stay.
+Close OBS and install the newer file in the same way over the old one. With the `.tar.gz`, delete the old folder first. Your settings and keys stay.
 
 A server address with an `@` anywhere in it is refused now, because OBS writes the address to its log. Put that part into the key field.
 
 ### Uninstall
 
-1. Close OBS.
-2. Open the installed apps in the Windows settings and remove "NTJ Vertical for OBS Studio".
+Close OBS first.
+
+| System | How |
+|---|---|
+| Windows | Open the installed apps in the Windows settings and remove "NTJ Vertical for OBS Studio". |
+| Ubuntu, `.deb` | `sudo apt remove ntj-obs-vertical` |
+| Ubuntu, `.tar.gz` | Delete the folder `~/.config/obs-studio/plugins/ntj-obs-vertical`. |
+| macOS | Delete `ntj-obs-vertical.plugin` in `~/Library/Application Support/obs-studio/plugins`. In the Finder: menu Go, Go to Folder. |
 
 This removes only the plugin's own program files. **These things stay on the PC:**
 
@@ -94,9 +142,11 @@ This removes only the plugin's own program files. **These things stay on the PC:
 | The hotkey, if you set one (no stream key is stored with it) | In the OBS scene collection |
 | Files of the NTJ Doctor, if you used it: `measurements.json` and saved reports (no stream keys) | In `%APPDATA%\obs-studio\plugin_config\ntj-doctor`, also with a portable OBS |
 
+The folder `%APPDATA%\obs-studio` is for Windows. It is `~/.config/obs-studio` on Linux and `~/Library/Application Support/obs-studio` on macOS.
+
 To remove the keys as well, close OBS and delete `ntj-vertical.json` and `ntj-vertical.json.bak` in every profile folder. If somebody else gets the PC, also make new stream keys on the platforms.
 
-### Portable OBS, or without the installer
+### Portable OBS on Windows, or without the installer
 
 1. Close OBS.
 2. Unpack the zip.
@@ -112,7 +162,7 @@ The result must look like this:
 
 To update, replace the folder. To remove the plugin, delete the folder; the settings with the stream keys stay in this case too. A portable OBS keeps its profiles, and so the keys, in its own folder.
 
-### Install without questions
+### Install without questions (Windows)
 
 For somebody who looks after many PCs: `/S` after the installer's name installs without questions. To remove without questions, run `"C:\ProgramData\obs-studio\plugins\ntj-obs-vertical\uninstall.exe" /S`. Both need administrator rights. With `/S` the installer:
 
@@ -232,7 +282,7 @@ The Docks menu has no "NTJ Vertical": look in the log (Help, Log Files).
 | Line in the log | What to do |
 |---|---|
 | "side panel added to the Docks menu" | It is there. Tick it in the Docks menu; it can be a small window behind the OBS window. |
-| "side panel not installed" | The file `ntj-obs-vertical-panel.dll` is not next to `ntj-obs-vertical.dll`. Run the installer again, or copy the whole folder of the zip. |
+| "side panel not installed" | The file of the panel is missing: `ntj-obs-vertical-panel.dll` next to `ntj-obs-vertical.dll` on Windows. Install the plugin again, or copy the whole folder of the zip. |
 | "side panel not loaded, use the Tools menu" | The file cannot be used. Install the plugin again, and check that OBS is 33.0 or later. |
 
 Everything else works without the panel. In OBS's Safe Mode there is no panel, because OBS loads no plugins there.
@@ -638,7 +688,8 @@ The line starts with "Stills:". "Stills: nothing to report" means that all is we
 - A `?` part in the server address of an "Other" destination is allowed, and OBS writes it to its log as you typed it.
 - Twitch's vertical picture needs its own "Dual Format". TikTok, Facebook and Twitch were not tried.
 - With `[V]` scenes: no stills, a second full drawing all the time, and the file information of the stream says 60 pictures per second when OBS runs at 60, although 30 arrive.
-- The installer is not signed, so Windows warns about it. The DLLs are not signed either.
+- Nothing is signed with a certificate, so Windows and macOS warn about it.
+- On macOS the encoder is always x264, which runs on the processor. Apple's own video encoder is not used, because nobody has tried it here.
 - The side panel is made for the Qt of OBS 33. A later OBS may need a new build of the plugin for the panel; without it, everything else still works.
 
 ---
@@ -695,6 +746,8 @@ data/locale/en-US.ini
 tests/                  unit, composer and headless tests, the cost bench, a stand-in for OBS's frontend,
                         panel-try/ (the steps of the trial in the real OBS)
 installer/windows.nsi   Windows installer (NSIS)
+packaging/              packages for Linux and macOS, and their trial in the real OBS
+src/platform/           threads and facts about the PC, where Windows, Linux and macOS differ
 docker/                 scripts that run inside the build containers
 build.sh                tests and builds, in Docker
 ```
@@ -816,18 +869,35 @@ dist/windows/ntj-obs-vertical/ntj-obs-vertical.dll
 dist/windows/ntj-obs-vertical/ntj-obs-vertical-panel.dll
 ```
 
+### The packages for Linux and macOS
+
+`packaging/` holds what makes and tries them. The scripts are the same in all NTJ plugins; `packaging/plugin.env` has the texts of this one.
+
+- **Linux.** The last step of `./build.sh linux` makes the `.deb` and the `.tar.gz` (`packaging/linux/package.sh`). They are built on Ubuntu 26.04 with its OBS 32.1 and Qt 6.10, so that they load in that OBS and in OBS 33. The `.deb` puts the files where Ubuntu's OBS looks, and links to them under `/usr/local`, where the OBS project's own `.deb` looks. `./packaging/linux/try-in-obs.sh` installs both packages in a container with each of the two OBS versions and starts OBS.
+- **macOS.** `./packaging/macos/build.sh` needs a Mac with Xcode's command line tools, CMake and Ninja. It builds against the headers of the OBS 33.0.3 source release, the libraries of its two macOS apps, and the Qt and obs-deps that OBS was built with, all checked against pinned SHA-256 numbers. Plugin and panel are universal and signed ad hoc, which is a signature without a name. `./packaging/macos/try-in-obs.sh` installs the `.pkg` and starts OBS; it is for a machine that is thrown away, because it writes OBS settings.
+
 ### Build on GitHub
 
-Actions, "release", "Run workflow" (command line: `gh workflow run release.yml --ref <branch or tag>`). The workflow is manual only and has no automatic trigger. It builds and tests the side panel on Windows, runs the Linux tests and the Windows build, and keeps the installer, the zip and the SHA-256 file as an artifact named `ntj-obs-vertical-<version>-<commit>`. When a test of the Linux or Windows build fails, these files are not uploaded. A last job on Windows starts the real OBS 33.0.3 with the built zip three times (and once without the plugin, to compare what OBS itself reports as not freed) and keeps pictures of the panel and OBS's logs as the artifact `obs-proof` (`src/dock/try/try-in-obs.ps1`). GitHub deletes the artifacts after 1 day.
+Actions, "release", "Run workflow" (command line: `gh workflow run release.yml --ref <branch or tag>`). The workflow is manual only and has no automatic trigger. It runs the tests and builds the files for Windows, Linux and macOS. When all of them are built, it keeps them with the SHA-256 file as an artifact named `ntj-obs-vertical-<version>-<commit>`. Then it starts the real OBS 33.0.3 with these files on Windows and on macOS (Apple Silicon and Intel); on Linux that is part of the build job. Pictures of the panel and OBS's logs are in the artifacts `obs-proof-*`. GitHub deletes the artifacts after 1 day.
 
 Started on a tag `vX.Y.Z` that equals the version in `CMakeLists.txt`, it also creates a draft release with the same files. A draft stays invisible until a maintainer publishes it.
 
 ## What was tested
 
+The machines of GitHub have no graphics card and no camera. "OBS starts" means: the package is installed, the real OBS runs, its log says that the plugin and the side panel are loaded, and a test module clicks through the panel.
+
+| System | Tested | Not tested |
+|---|---|---|
+| Windows | OBS 33.0.3 starts on Windows Server 2022. The installer in Wine. | A real streaming PC, the installer on real Windows |
+| Ubuntu 26.04 | Unit tests and all tests in a real libobs 32.1. OBS 33.0.3 (`.deb` of the OBS project) and OBS 32.1.0 (Ubuntu) start, each with the `.deb` and with the `.tar.gz`. | A desktop with Wayland or a graphics card, other distributions, other versions of Ubuntu, Flatpak |
+| macOS | OBS 33.0.3 starts on macOS 15 on Apple Silicon and on Intel, with the `.pkg` installed for the user. The unit tests and the tests of the panel, on both kinds of processor (Intel also through Rosetta). | A Mac with a screen and a user: the steps in System Settings, macOS 13, 14 and 26, a long session, Apple's video encoder (not used) |
+
+And by part:
+
 | Part | Tested | Not tested |
 |---|---|---|
-| The plugin in OBS | On Linux in a real libobs, against the OBS 32.1 headers of the Ubuntu package | OBS on real Windows, OBS 33 at run time |
-| Windows DLL | Compiled against the OBS 33.0.3 headers, imports and exports checked, loaded in Wine when Wine can run OBS's DLLs | Running in OBS on Windows, thread priority and "keep the PC awake" there |
+| The plugin in OBS | On Linux in a real libobs, against the OBS 32.1 headers of the Ubuntu package. In the real OBS on all three systems it makes the vertical picture with x264 and tries a server that is not there. | A stream out of the real OBS that arrives |
+| Windows DLL | Compiled against the OBS 33.0.3 headers, imports and exports checked, loaded in Wine when Wine can run OBS's DLLs, and in OBS 33.0.3 on Windows Server 2022 | Thread priority and "keep the PC awake" there |
 | Installer | In Wine only | Real Windows |
 | Streaming | To RTMP receivers on the same machine, with invented keys. **Nothing was ever sent to the real YouTube or Instagram servers.** | The real YouTube, Instagram, TikTok, Facebook and Twitch, a real internet line, whether Instagram takes 1080x1920 and 48 kHz sound |
 | Encoders | x264 `superfast`. The order and the fallback of the others with a fake registry and a stub encoder. | Quick Sync, AMF and NVENC on real hardware |
