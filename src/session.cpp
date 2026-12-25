@@ -987,6 +987,11 @@ bool Session::make_output(Dest &d, std::string &err)
 		if (main_delay)
 			obs_output_set_delay(d.output, main_delay, 0);
 	}
+	{
+		const char *codec = obs_encoder_get_codec(d.cfg.vertical ? venc : main_venc);
+		std::lock_guard<std::mutex> lk(g_st);
+		g_dest[d.index].codec = codec ? codec : "";
+	}
 	signal_handler_t *sh = obs_output_get_signal_handler(d.output);
 	signal_handler_connect(sh, "starting", sig_starting, &d);
 	signal_handler_connect(sh, "start", sig_start, &d);

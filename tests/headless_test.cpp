@@ -1024,7 +1024,7 @@ static std::string texts_of(const ntj_panel_state &s)
 {
 	std::string all = std::string(s.headline) + "\n" + s.summary + "\n" + s.warning + "\n" + s.note;
 	for (uint32_t i = 0; i < s.row_count && i < NTJ_PANEL_ROWS; i++)
-		all += std::string("\n") + s.rows[i].name + "|" + s.rows[i].state + "|" + s.rows[i].detail;
+		all += std::string("\n") + s.rows[i].name + "|" + s.rows[i].state + "|" + s.rows[i].detail + "|" + s.codecs[i].name;
 	return all;
 }
 static std::string g_seen; // the texts of every state that was read
@@ -1106,6 +1106,7 @@ static void test_panel(const std::string &plugin_handle_path)
 		CHECK(s.can_start == 0 && s.can_stop == 1);
 		CHECK(std::string(s.summary).find("1080x1920") == 0, "%s", s.summary);
 		CHECK(s.row_count == 1 && std::string(s.rows[0].state) == "Connecting", "%s", texts_of(s).c_str());
+		CHECK(s.codecs[0].kind == NTJ_CODEC_NONE, "a codec before anything is sent: %s", texts_of(s).c_str());
 		g_host->stop(g_host->ctx);
 		s = panel_read_now();
 		CHECK(std::string(s.headline) == "Stopping" && s.can_start == 0 && s.can_stop == 0, "%s", texts_of(s).c_str());
@@ -1128,6 +1129,33 @@ static void test_panel(const std::string &plugin_handle_path)
 	CHECK(g_picture != nullptr);
 	if (!g_picture)
 		return;
+	step("the codec of what is really sent, only while it is sent");
+	{
+		next_port(); // the one of the silent server above may still be closing
+		std::string err;
+		auto r = bench::Receiver::start(next_port(), g_dir + "/panel-codec.mkv", err);
+		CHECK(r != nullptr, "%s", err.c_str());
+		if (!r)
+			return;
+		clear_dests();
+		set_dest(1, true, r->url(), "bench");
+		g_host->start(g_host->ctx);
+		CHECK(wait_until([] { return std::string(panel_read_now().rows[0].state) == "Live"; }, 25000), "%s",
+		      texts_of(panel_read_now()).c_str());
+		s = panel_read_now();
+		CHECK(s.codecs[0].kind == NTJ_CODEC_H264 && std::string(s.codecs[0].name) == "H.264", "%s", texts_of(s).c_str());
+		CHECK(s.codecs[1].kind == NTJ_CODEC_NONE);
+		sleep_s(2);
+		g_host->stop(g_host->ctx);
+		CHECK(wait_until(
+			      [] {
+				      const ntj_panel_state now = panel_read_now();
+				      return std::string(now.headline) == "Not sending" && now.can_start == 1;
+			      },
+			      20000));
+		CHECK(panel_read_now().codecs[0].kind == NTJ_CODEC_NONE);
+		sleep_s(0.5);
+	}
 	clear_dests();
 	g_host->start(g_host->ctx);
 	s = panel_read_now();

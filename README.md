@@ -248,6 +248,16 @@ At the top, one coloured word for the whole vertical stream:
 
 Under the word are the size, the frame rate and the encoder, then a box with a warning when there is one (the same texts as at the [top of the settings window](#messages-at-the-top-of-the-window)). Then each destination that is switched on: its name, one coloured word and a line under it.
 
+Next to the name of a destination that is "Live" is a small round label with the **video format** that is sent, taken from the encoder that really runs:
+
+| Label | Colour |
+|---|---|
+| "H.265" (HEVC) | green |
+| "H.264" | blue |
+| anything else | grey, with its name |
+
+This plugin sends only H.264, so that is the label you see.
+
 | Word of a destination | Colour | Meaning |
 |---|---|---|
 | "Ready" | grey | Switched on; nothing is sent yet |
@@ -898,6 +908,7 @@ And by part:
 |---|---|---|
 | The plugin in OBS | On Linux in a real libobs, against the OBS 32.1 headers of the Ubuntu package. In the real OBS on all three systems it makes the vertical picture with x264 and tries a server that is not there. | A stream out of the real OBS that arrives |
 | Windows DLL | Compiled against the OBS 33.0.3 headers, imports and exports checked, loaded in Wine when Wine can run OBS's DLLs, and in OBS 33.0.3 on Windows Server 2022 | Thread priority and "keep the PC awake" there |
+| Side panel | Its own tests on Linux, Windows and macOS, also the colours of the format labels with made-up states. The label "H.264" while a destination is live, and no label before and after: on Linux in a real libobs, with a stand-in for the panel. In OBS 33.0.3 on the machines of GitHub: hidden at first, docked again at the next start, Start, Stop with two presses, Settings, no key and no address shown, no label while nothing is sent, light and dark theme | The label in the real OBS window while it is live. A real PC, dragging it by hand, a later OBS |
 | Installer | In Wine only | Real Windows |
 | Streaming | To RTMP receivers on the same machine, with invented keys. **Nothing was ever sent to the real YouTube or Instagram servers.** | The real YouTube, Instagram, TikTok, Facebook and Twitch, a real internet line, whether Instagram takes 1080x1920 and 48 kHz sound |
 | Encoders | x264 `superfast`. The order and the fallback of the others with a fake registry and a stub encoder. | Quick Sync, AMF and NVENC on real hardware |

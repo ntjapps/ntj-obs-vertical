@@ -285,6 +285,8 @@ graphics thread; a second private source draws the canvas path). So the window h
 - Start, Stop and Settings are the calls of the Tools menu and the settings window.
 - Texts are cut to the fixed fields, and keys, addresses and paths are taken out before they reach the panel.
 - `src/dock/` is shared with ntj-obs-capture.
+- The label for the codec is `obs_encoder_get_codec` of the encoder that the output of the destination has, asked once when the output is made, and given to the panel only while the destination is live. H.265 is green, H.264 blue, everything else grey, and the name is always written.
+- New fields go to the end of `ntj_panel_state`. The panel says how much room it has and the plugin how much it filled, so a panel and a plugin of different age still work together (`hand_over` in `src/dock/panel_text.cpp`).
 
 ## Not in the first version
 

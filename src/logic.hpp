@@ -99,6 +99,7 @@ struct DestInfo {
 	DestState state = DestState::Off;
 	int attempt = 0;
 	std::string error;
+	std::string codec; // of the encoder that the output has, as OBS names it
 };
 std::string dest_state_text(const DestInfo &d);
 

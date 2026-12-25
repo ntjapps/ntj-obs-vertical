@@ -687,6 +687,34 @@ static void test_panel_running()
 	CHECK_STR(panel_state(f).summary, "Only destinations of the normal picture");
 }
 
+// The label for the codec is only there while a destination is live, and it is the codec of its own encoder.
+static void test_panel_codec()
+{
+	PanelFacts f = two_destinations(Mode::Running, DestState::Live, DestState::Live);
+	f.label[2].enabled = true;
+	f.dest[2].state = DestState::Live;
+	f.dest[0].codec = "h264";
+	f.dest[1].codec = "hevc";
+	f.dest[2].codec = "av1";
+	ntj_panel_state p = panel_state(f);
+	CHECK(p.codecs[0].kind == NTJ_CODEC_H264 && p.codecs[1].kind == NTJ_CODEC_H265 && p.codecs[2].kind == NTJ_CODEC_OTHER);
+	CHECK_STR(p.codecs[0].name, "H.264");
+	CHECK_STR(p.codecs[1].name, "H.265");
+	CHECK_STR(p.codecs[2].name, "AV1");
+	CHECK(p.codecs[3].kind == NTJ_CODEC_NONE);
+
+	for (DestState s : {DestState::Off, DestState::Waiting, DestState::Connecting, DestState::Reconnecting, DestState::Retrying,
+			    DestState::Failed, DestState::Stopping, DestState::Stopped}) {
+		f.dest[0].state = s;
+		CHECK(panel_state(f).codecs[0].kind == NTJ_CODEC_NONE);
+	}
+	// a row that is not listed does not move the labels of the others
+	f.label[0].enabled = false;
+	f.dest[0].state = DestState::Off;
+	p = panel_state(f);
+	CHECK(p.row_count == 2 && p.codecs[0].kind == NTJ_CODEC_H265 && p.codecs[1].kind == NTJ_CODEC_OTHER);
+}
+
 static void test_panel_starting_stopping()
 {
 	PanelFacts f = two_destinations(Mode::Starting, DestState::Waiting, DestState::Waiting);
@@ -760,6 +788,7 @@ int main()
 {
 	test_panel_idle();
 	test_panel_running();
+	test_panel_codec();
 	test_panel_starting_stopping();
 	test_panel_secrets();
 	test_panel_private_and_long();

@@ -533,6 +533,8 @@ ntj_panel_state panel_state(const PanelFacts &f)
 			}
 			break;
 		}
+		if (d.state == DestState::Live) // only what is really being sent
+			out.codecs[out.row_count - 1] = ntj::dock::codec_label(d.codec);
 		put(row.name, shown(name));
 		put(row.state, state);
 		put(row.detail, shown(detail));

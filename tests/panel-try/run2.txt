@@ -9,6 +9,8 @@ click start
 wait 4500
 expect badge Not live
 expect rows Trying again
+# nothing is sent: no label for a codec
+no-text H.264
 no-text panelkey
 no-text 127.0.0.1
 grab trying
