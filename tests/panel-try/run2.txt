@@ -1,0 +1,27 @@
+# Second start, light theme, with one destination to which nothing answers (profile/ntj-vertical.json).
+wait 1000
+place
+expect badge Not sending
+expect rows Test stream
+expect rows Ready
+grab restored
+click start
+wait 4500
+expect badge Not live
+expect rows Trying again
+no-text panelkey
+no-text 127.0.0.1
+grab trying
+# one press stops nothing
+click stop
+wait 300
+expect-button stop Press again to stop
+expect badge Not live
+grab press-again
+wait 600
+click stop
+wait 6000
+expect badge Not sending
+expect-button stop Stop
+grab stopped
+close

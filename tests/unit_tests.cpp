@@ -552,8 +552,209 @@ static void test_shed()
 	CHECK(shed_debt_stale(500, 1000, frame));                           // time went back
 }
 
+static std::string row_of(const ntj_panel_state &p, uint32_t i)
+{
+	const ntj_panel_row &r = p.rows[i];
+	return std::string(r.name) + "|" + r.state + "|" + r.detail + "|" + std::to_string(r.level);
+}
+
+static PanelFacts two_destinations(Mode mode, DestState first, DestState second)
+{
+	PanelFacts f;
+	f.session.mode = mode;
+	f.session.vertical = true;
+	f.session.size = {1080, 1920};
+	f.session.fps = 30;
+	f.session.encoder = "x264 (software)";
+	f.label[0].enabled = f.label[1].enabled = true;
+	f.label[0].type = DestType::YouTube;
+	f.label[1].name = "Church page";
+	f.label[1].vertical = false;
+	f.dest[0].state = first;
+	f.dest[1].state = second;
+	return f;
+}
+
+static void test_panel_idle()
+{
+	PanelFacts f;
+	ntj_panel_state p = panel_state(f);
+	CHECK(p.size == sizeof(p));
+	CHECK_STR(p.headline, "Not sending");
+	CHECK(p.level == NTJ_NEUTRAL && p.row_count == 0 && p.can_start == 1 && p.can_stop == 0);
+	CHECK_STR(p.warning, "");
+	CHECK_STR(p.summary, "");
+	CHECK_STR(p.note, "Stills: nothing to report");
+
+	f = two_destinations(Mode::Idle, DestState::Off, DestState::Off);
+	f.label[1].name = "";
+	f.label[1].type = DestType::Instagram;
+	p = panel_state(f);
+	CHECK(p.row_count == 2);
+	CHECK_STR(row_of(p, 0), "YouTube|Ready|Vertical picture|0");
+	CHECK_STR(row_of(p, 1), "Instagram|Ready|Normal picture|0");
+
+	f.label[1].type = DestType::Other;
+	f.stills = "Top picture: file not found";
+	f.session.error = "No destination is switched on";
+	p = panel_state(f);
+	CHECK(p.level == NTJ_BAD && p.can_start == 1);
+	CHECK_STR(p.headline, "Not sending");
+	CHECK_STR(p.warning, "No destination is switched on");
+	CHECK_STR(p.note, "Stills: Top picture: file not found");
+	CHECK_STR(p.rows[1].name, "Destination 2");
+
+	// switched off and left over from the session before: not listed while nothing runs
+	f.label[1].enabled = false;
+	f.dest[1].state = DestState::Failed;
+	CHECK(panel_state(f).row_count == 1);
+}
+
+static void test_panel_running()
+{
+	PanelFacts f = two_destinations(Mode::Running, DestState::Live, DestState::Live);
+	ntj_panel_state p = panel_state(f);
+	CHECK_STR(p.headline, "LIVE");
+	CHECK(p.level == NTJ_GOOD && p.can_start == 0 && p.can_stop == 1);
+	CHECK_STR(p.summary, "1080x1920, 30 fps, x264 (software)");
+	CHECK_STR(row_of(p, 0), "YouTube|Live|Vertical picture|1");
+
+	// one is live, one is not: still "LIVE", as a warning
+	f.dest[1].state = DestState::Failed;
+	f.dest[1].error = "Could not connect";
+	p = panel_state(f);
+	CHECK_STR(p.headline, "LIVE");
+	CHECK(p.level == NTJ_WARN);
+	CHECK_STR(row_of(p, 1), "Church page|Failed|Could not connect|4");
+
+	f.dest[1].state = DestState::Reconnecting;
+	f.dest[1].attempt = 3;
+	p = panel_state(f);
+	CHECK(p.level == NTJ_WARN);
+	CHECK_STR(row_of(p, 1), "Church page|Reconnecting|Connection lost, trying again (try 3)|3");
+
+	// a notice alone is a warning too
+	f.dest[1].state = DestState::Live;
+	f.session.notice = "Not applied yet: size";
+	p = panel_state(f);
+	CHECK(p.level == NTJ_WARN);
+	CHECK_STR(p.warning, "Not applied yet: size");
+
+	// nobody is live: never "LIVE"
+	f = two_destinations(Mode::Running, DestState::Connecting, DestState::Waiting);
+	p = panel_state(f);
+	CHECK_STR(p.headline, "Connecting");
+	CHECK(p.level == NTJ_BUSY);
+	CHECK_STR(row_of(p, 1), "Church page|Waits for OBS's stream|Normal picture|2");
+	f.dest[0].state = DestState::Waiting;
+	CHECK_STR(panel_state(f).headline, "Waiting");
+	f.dest[0].state = DestState::Reconnecting;
+	p = panel_state(f);
+	CHECK_STR(p.headline, "Reconnecting");
+	CHECK(p.level == NTJ_WARN);
+	f.dest[0].state = DestState::Retrying;
+	p = panel_state(f);
+	CHECK_STR(p.headline, "Not live");
+	CHECK(p.level == NTJ_WARN);
+	CHECK_STR(row_of(p, 0), "YouTube|Trying again|Could not connect|3");
+	f.dest[0].state = f.dest[1].state = DestState::Failed;
+	p = panel_state(f);
+	CHECK_STR(p.headline, "Not sending");
+	CHECK(p.level == NTJ_BAD && p.can_stop == 1);
+
+	// stopped with a reason (the protection of the upload) is a warning; without one it is not
+	f = two_destinations(Mode::Running, DestState::Live, DestState::Stopped);
+	CHECK(panel_state(f).level == NTJ_GOOD);
+	f.dest[1].error = "Paused";
+	CHECK(panel_state(f).level == NTJ_WARN);
+
+	// switched off while live but still ending: it is listed until it is off
+	f = two_destinations(Mode::Running, DestState::Live, DestState::Stopping);
+	f.label[1].enabled = false;
+	CHECK(panel_state(f).row_count == 2);
+	f.dest[1].state = DestState::Off;
+	CHECK(panel_state(f).row_count == 1);
+
+	f.session.vertical = false;
+	CHECK_STR(panel_state(f).summary, "Only destinations of the normal picture");
+}
+
+static void test_panel_starting_stopping()
+{
+	PanelFacts f = two_destinations(Mode::Starting, DestState::Waiting, DestState::Waiting);
+	ntj_panel_state p = panel_state(f);
+	CHECK_STR(p.headline, "Starting");
+	CHECK(p.level == NTJ_BUSY && p.can_start == 0 && p.can_stop == 1);
+	f.session.mode = Mode::Stopping;
+	f.session.stop_note = "A server does not answer";
+	p = panel_state(f);
+	CHECK_STR(p.headline, "Stopping");
+	CHECK(p.level == NTJ_BUSY && p.can_start == 0 && p.can_stop == 0);
+	CHECK_STR(p.warning, "A server does not answer");
+	f.save_failed = true;
+	p = panel_state(f);
+	CHECK(p.level == NTJ_WARN);
+	CHECK_STR(p.warning, "The settings cannot be saved (is the disk full?). A server does not answer");
+}
+
+static void test_panel_secrets()
+{
+	auto of = [](const std::string &server, const std::string &key) {
+		std::vector<std::string> s;
+		add_secrets(s, server, key);
+		std::string all;
+		for (const std::string &part : s)
+			all += part + " ";
+		return all;
+	};
+	CHECK_STR(of("", ""), "");
+	CHECK_STR(of("", "k-1"), "k-1 ");
+	CHECK_STR(of("rtmps://a.example.com:443/live2", "k-1"), "k-1 rtmps://a.example.com:443/live2 a.example.com ");
+	CHECK_STR(of("rtmp://127.0.0.1/app", ""), "rtmp://127.0.0.1/app 127.0.0.1 ");
+	CHECK_STR(of("rtmp://[2001:db8::1]:1935/a", ""), "rtmp://[2001:db8::1]:1935/a 2001:db8::1 ");
+	CHECK_STR(of("rtmp://live/app", ""), "rtmp://live/app "); // "live" alone is a word of the texts
+}
+
+static void test_panel_private_and_long()
+{
+	PanelFacts f = two_destinations(Mode::Running, DestState::Failed, DestState::Retrying);
+	f.secrets = {"abcd-efgh-ijkl", "rtmp://stream.example.com/app", "stream.example.com"};
+	f.label[0].name = "key abcd-efgh-ijkl";
+	f.dest[0].error = "No answer from stream.example.com";
+	f.dest[1].error = "rtmp://other.example.net/x refused";
+	f.stills = "cannot read C:\\Users\\someone\\top.png";
+	f.session.notice = "bad key abcd-efgh-ijkl";
+	f.session.encoder = "x264 (software)";
+	const ntj_panel_state p = panel_state(f);
+	const std::string all = std::string(p.headline) + p.summary + p.warning + p.note + row_of(p, 0) + row_of(p, 1);
+	for (const char *secret : {"abcd-efgh-ijkl", "example.com", "example.net", "rtmp:", "Users"})
+		CHECK(all.find(secret) == std::string::npos);
+	CHECK_STR(p.rows[0].name, "key ***");
+	CHECK_STR(p.rows[1].detail, "(hidden) refused");
+
+	// texts longer than their field are cut and still end
+	f.label[0].name = std::string(500, 'n');
+	f.dest[0].error = std::string(5000, 'e');
+	f.session.notice = std::string(5000, 'w');
+	const ntj_panel_state q = panel_state(f);
+	CHECK(std::string(q.rows[0].name).size() == sizeof(q.rows[0].name) - 1);
+	CHECK(std::string(q.rows[0].detail).size() == sizeof(q.rows[0].detail) - 1);
+	CHECK(std::string(q.warning).size() == sizeof(q.warning) - 1);
+
+	// eight destinations fill the eight rows
+	PanelFacts all_of_them;
+	for (DestLabel &l : all_of_them.label)
+		l.enabled = true;
+	CHECK(panel_state(all_of_them).row_count == 8);
+}
+
 int main()
 {
+	test_panel_idle();
+	test_panel_running();
+	test_panel_starting_stopping();
+	test_panel_secrets();
+	test_panel_private_and_long();
 	test_scene_matrix();
 	test_scenes();
 	test_path();

@@ -8,7 +8,7 @@ A plugin for OBS Studio on Windows. It makes an upright picture (9:16, for phone
 
 ## Contents
 
-- For the media team: [What it does](#what-it-does) | [What you need](#what-you-need) | [Install](#install) | [First use](#first-use) | [Stream keys](#stream-keys-keep-them-safe) | [While you are live](#while-you-are-live) | [All settings](#all-settings) | [Example setups](#example-setups) | [The other NTJ plugins](#together-with-the-other-ntj-plugins) | [NTJ Doctor](#ntj-doctor) | [Resource use and delay](#resource-use-and-delay) | [Problems and solutions](#problems-and-solutions) | [Known limits](#known-limits)
+- For the media team: [What it does](#what-it-does) | [What you need](#what-you-need) | [Install](#install) | [First use](#first-use) | [The side panel](#the-side-panel) | [Stream keys](#stream-keys-keep-them-safe) | [While you are live](#while-you-are-live) | [All settings](#all-settings) | [Example setups](#example-setups) | [The other NTJ plugins](#together-with-the-other-ntj-plugins) | [NTJ Doctor](#ntj-doctor) | [Resource use and delay](#resource-use-and-delay) | [Problems and solutions](#problems-and-solutions) | [Known limits](#known-limits)
 - For developers: [How it works](#how-it-works) | [Measurements in detail](#measurements-in-detail) | [Building and testing](#building-and-testing) | [What was tested](#what-was-tested) | [Licence](#licence)
 
 ## What it does
@@ -20,6 +20,7 @@ A plugin for OBS Studio on Windows. It makes an upright picture (9:16, for phone
 - **It can also send the normal picture to more places.** Such a destination is a copy of OBS's own stream and costs only upload.
 - **OBS's own stream comes first.** When the PC or the upload is too slow, the plugin makes its own work smaller. See [When the PC or the internet is too slow](#when-the-pc-or-the-internet-is-too-slow).
 - **While nothing is sent, nothing of it runs.**
+- **It has a side panel in OBS** that shows the state, with Start, Stop and Settings. See [The side panel](#the-side-panel).
 
 What it does not do:
 
@@ -68,7 +69,7 @@ There can also be a **test build** on the [Actions](../../actions) page: workflo
 
 ### 3. Check that OBS has loaded it
 
-The Tools menu of OBS now has **"NTJ Vertical settings"** and **"NTJ Vertical start / stop"**. In the log (Help, Log Files) there is this line:
+The Tools menu of OBS now has **"NTJ Vertical settings"** and **"NTJ Vertical start / stop"**, and the Docks menu has **"NTJ Vertical"** ([the side panel](#the-side-panel)). In the log (Help, Log Files) there is this line:
 
 ```
 [ntj-obs-vertical] version 0.1.0 loaded
@@ -105,6 +106,7 @@ The result must look like this:
 
 ```
 ...\plugins\ntj-obs-vertical\ntj-obs-vertical.dll
+...\plugins\ntj-obs-vertical\ntj-obs-vertical-panel.dll
 ...\plugins\ntj-obs-vertical\data\locale\en-US.ini
 ```
 
@@ -149,7 +151,7 @@ Never put the key into the server field. OBS writes the server address to its lo
 
 **With OBS's stream (the normal way).** The box "Start and stop with OBS's stream" is on at first. The vertical stream then starts a moment after OBS's own stream has started, and ends with it.
 
-**By hand.** Use "Start (or apply changes while live)" and "Stop" in the settings window, or Tools, "NTJ Vertical start / stop", or a hotkey (OBS Settings, Hotkeys, "NTJ Vertical start / stop"; no key is set at first). The vertical stream also works when OBS itself does not stream. If the box above is on, it still ends when OBS's stream ends.
+**By hand.** Use "Start (or apply changes while live)" and "Stop" in the settings window, or the buttons of [the side panel](#the-side-panel), or Tools, "NTJ Vertical start / stop", or a hotkey (OBS Settings, Hotkeys, "NTJ Vertical start / stop"; no key is set at first). The vertical stream also works when OBS itself does not stream. If the box above is on, it still ends when OBS's stream ends.
 
 ### 4. Check it
 
@@ -167,6 +169,73 @@ and each destination should say **"Live"**. Then look at the preview on YouTube 
 2. **Then** untick the destination or stop the plugin.
 
 The other way round, the last picture stays frozen for the viewers.
+
+## The side panel
+
+The plugin adds a panel to the OBS window: **NTJ Vertical**. It shows what the vertical stream does, and it has the buttons Start, Stop and Settings. The Tools menu entries work as before; you do not need the panel.
+
+### Show it
+
+1. In OBS, open the **Docks** menu and tick **"NTJ Vertical"**. The panel is hidden until you do this once.
+2. It opens as a small window of its own. Drag it by its title bar to a side of the OBS window.
+3. OBS remembers the place for the next start. If you cannot move it, untick **Lock Docks** in the Docks menu.
+
+### What it shows
+
+At the top, one coloured word for the whole vertical stream:
+
+| Word | Colour | Meaning |
+|---|---|---|
+| "Not sending" | grey | Nothing is sent. Red: the last start failed, or every destination failed; yellow: no destination is left to send to, or the settings cannot be saved. |
+| "Starting", "Stopping" | blue | Wait |
+| "Connecting" | blue | Wait |
+| "Waiting" | blue | Only destinations of the normal picture are waiting for OBS's own stream |
+| "LIVE" | green | At least one destination gets the picture and nothing is wrong |
+| "LIVE" | yellow | At least one destination gets the picture, **but something is wrong**: read the lines below |
+| "Reconnecting" | yellow | A line was lost and no destination is live. It tries again. |
+| "Not live" | yellow | No destination gets the picture: read the lines below |
+| "State not up to date" | yellow | The panel could not read the state for some seconds, for example while OBS is busy. What is below is old. |
+
+Under the word are the size, the frame rate and the encoder, then a box with a warning when there is one (the same texts as at the [top of the settings window](#messages-at-the-top-of-the-window)). Then each destination that is switched on: its name, one coloured word and a line under it.
+
+| Word of a destination | Colour | Meaning |
+|---|---|---|
+| "Ready" | grey | Switched on; nothing is sent yet |
+| "Off" | grey | Not part of what runs now |
+| "Waits for OBS's stream" | blue | A normal destination: start OBS's stream |
+| "Connecting", "Stopping" | blue | Wait |
+| "Live" | green | The picture goes out |
+| "Reconnecting", "Trying again" | yellow | The line under it says why. It comes back by itself when the cause is gone. |
+| "Stopped" | grey, or yellow with a reason | Stopped |
+| "Failed" | red | It has given up. The line under it says why: see [Messages about a destination](#messages-about-a-destination). |
+
+The last line is about the [stills](#messages-about-the-stills).
+
+### The buttons
+
+- **Start** works with **one press and sends at once** to every destination that is switched on. It works only while nothing runs.
+- **Stop needs two presses.** The first press turns the button red, "Press again to stop". Press it again within 4 seconds. A double click does not stop.
+- **Settings** opens the settings window.
+
+After Start or Stop, the OBS window can wait a moment, as with the Tools menu.
+
+### What it never shows
+
+The panel can be on a screen that other people see. It shows **no stream key, no server address and no path of a file**: where a message has one, the panel says "(hidden)". It does show the names that you gave the destinations.
+
+The panel reads the state once a second while you can see it. Hidden, behind another panel's tab or with OBS minimized, it reads nothing.
+
+### When the panel is missing
+
+The Docks menu has no "NTJ Vertical": look in the log (Help, Log Files).
+
+| Line in the log | What to do |
+|---|---|
+| "side panel added to the Docks menu" | It is there. Tick it in the Docks menu; it can be a small window behind the OBS window. |
+| "side panel not installed" | The file `ntj-obs-vertical-panel.dll` is not next to `ntj-obs-vertical.dll`. Run the installer again, or copy the whole folder of the zip. |
+| "side panel not loaded, use the Tools menu" | The file cannot be used. Install the plugin again, and check that OBS is 33.0 or later. |
+
+Everything else works without the panel. In OBS's Safe Mode there is no panel, because OBS loads no plugins there.
 
 ## Stream keys: keep them safe
 
@@ -518,6 +587,7 @@ The line starts with "Stills:". "Stills: nothing to report" means that all is we
 | OBS takes long to close | A server does not answer. It ends by itself after up to about a minute. |
 | OBS does not react for some seconds after a change of the profile | A server does not answer. It goes on after 5 seconds at most. |
 | The video size is still that of the profile before | The same. See "Stopping. A server does not answer" above. |
+| The Docks menu has no "NTJ Vertical" | See [When the panel is missing](#when-the-panel-is-missing). |
 
 ### Installing
 
@@ -568,7 +638,8 @@ The line starts with "Stills:". "Stills: nothing to report" means that all is we
 - A `?` part in the server address of an "Other" destination is allowed, and OBS writes it to its log as you typed it.
 - Twitch's vertical picture needs its own "Dual Format". TikTok, Facebook and Twitch were not tried.
 - With `[V]` scenes: no stills, a second full drawing all the time, and the file information of the stream says 60 pictures per second when OBS runs at 60, although 30 arrive.
-- The installer is not signed, so Windows warns about it.
+- The installer is not signed, so Windows warns about it. The DLLs are not signed either.
+- The side panel is made for the Qt of OBS 33. A later OBS may need a new build of the plugin for the panel; without it, everything else still works.
 
 ---
 
@@ -596,7 +667,8 @@ OBS main output
 - **`[V]` scenes** are drawn on a private canvas with a matrix that puts the 9:16 strip of the normal canvas on the whole vertical picture. OBS draws and reads back a canvas on every frame; the frame rate divisor cannot reduce that. As long as the canvas exists, an empty callback on OBS's main video keeps OBS from closing the video under a destination that is still connecting, so OBS reads its main picture back too.
 - **Normal destinations** use the encoders of OBS's own stream and copy its stream delay.
 - **YouTube's server** is fixed: `rtmps://a.rtmps.youtube.com:443/live2`, the one in OBS's own list.
-- **The settings window** is OBS's own properties window of a private source that draws nothing. So there is no live preview, and no Qt is needed.
+- **The settings window** is OBS's own properties window of a private source that draws nothing. So there is no live preview, and this needs no Qt.
+- **The side panel** is a second DLL, `ntj-obs-vertical-panel.dll`, and the only part that uses Qt. It uses the Qt of the user's OBS and is built with Microsoft's compiler, as OBS's Qt is; the plugin itself is built with mingw-w64. The two talk through a small C interface (`src/dock/ntj_panel_api.h`). The plugin loads the panel when OBS has it beside the plugin, and works without it.
 - **The doctor's section** is built without libobs in `src/doctor_section.cpp`; `src/doctor_provider.cpp` reads OBS and the settings for it. It gets names of destinations only, never a key or an address. `session_doctor_view()` in `src/session.cpp` tells it what the running session does.
 
 ### Files
@@ -617,8 +689,11 @@ src/compose.*           makes the vertical picture in memory
 src/doctor_section.*    the section of this plugin for the NTJ Doctor, no libobs
 src/doctor_provider.cpp reads OBS for that section
 src/doctor/             the NTJ Doctor, copied unchanged into every NTJ plugin
+src/dock/               the side panel: C interface, loader, panel/ (Qt, built with MSVC), tests/,
+                        try/ (the trial in the real OBS on Windows); the same in ntj-obs-capture
 data/locale/en-US.ini
-tests/                  unit, composer and headless tests, the cost bench, a stand-in for OBS's frontend
+tests/                  unit, composer and headless tests, the cost bench, a stand-in for OBS's frontend,
+                        panel-try/ (the steps of the trial in the real OBS)
 installer/windows.nsi   Windows installer (NSIS)
 docker/                 scripts that run inside the build containers
 build.sh                tests and builds, in Docker
@@ -715,18 +790,21 @@ The version number is in `CMakeLists.txt` (`project(... VERSION ...)`). The inst
 In an Ubuntu 26.04 container (OBS 32.1 packages):
 
 1. Builds with `-Wall -Wextra -Werror`.
-2. Runs the unit tests (address and key checks, encoder order and settings, guards, retries, texts, geometry) and those of the doctor's section.
-3. Runs the composer test: the vertical picture, the stills and bad picture files.
-4. Runs the headless test: the plugin in a real libobs under Xvfb, with a stand-in for OBS's frontend and RTMP receivers on the same machine. Among other things: several destinations on one encoder, one that joins late or is corrected while live, stills, zoom, half-rate mode, the guards, refused keys, normal destinations, an encoder that fails (with a stub), `[V]` scenes, changes of the profile (also while a server does not answer), a change of the video settings (the test sends OBS's signal by hand; the real OBS keeps these settings locked while the plugin sends), a new and a renamed profile while live, Stop while a normal destination of an ended stream still hangs, a normal destination that is ticked while the others are being stopped, settings that cannot be written (a full disk), the hotkey, closing OBS while live, and that no key is in the plugin's log lines.
+2. Builds the side panel with the Qt 6 of Ubuntu and tests it without a screen, with pictures in `dist/panel-pictures-linux`.
+3. Runs the unit tests (address and key checks, encoder order and settings, guards, retries, texts, geometry) and those of the doctor's section.
+4. Runs the composer test: the vertical picture, the stills and bad picture files.
+5. Runs the headless test: the plugin in a real libobs under Xvfb, with a stand-in for OBS's frontend and RTMP receivers on the same machine. Among other things: several destinations on one encoder, one that joins late or is corrected while live, stills, zoom, half-rate mode, the guards, refused keys, normal destinations, an encoder that fails (with a stub), `[V]` scenes, changes of the profile (also while a server does not answer), a change of the video settings (the test sends OBS's signal by hand; the real OBS keeps these settings locked while the plugin sends), a new and a renamed profile while live, Stop while a normal destination of an ended stream still hangs, a normal destination that is ticked while the others are being stopped, settings that cannot be written (a full disk), the hotkey, closing OBS while live, and that no key is in the plugin's log lines. It runs again with a stand-in for the side panel: what the panel is told, that reading it never waits, the buttons, a panel that does not fit and a dock name that is taken.
 
 ### What `build.sh windows` does
 
 1. Downloads the OBS 33.0.3 source release and Windows x64 zip and checks both against a pinned SHA-256. Import libraries are made from the DLLs in the zip.
 2. Checks that `obs-frontend-api.dll` has every `obs_frontend_*` function that the plugin calls.
 3. Cross-compiles the DLL with mingw-w64. The compiler's runtime is linked statically.
-4. Checks that the DLL imports only `obs.dll`, `obs-frontend-api.dll` and Windows system DLLs, and that the module functions are exported.
+4. Checks that the DLL imports only `obs.dll`, `obs-frontend-api.dll` and Windows system DLLs, and that the module functions are exported. It takes the side panel from `dist/panel/` and checks what it exports and imports.
 5. Builds the installer with NSIS (warnings are errors).
 6. In Wine, without network: loads the DLL next to OBS's own DLLs when Wine can run them, and tries the installer (refuses an OBS that is too old, installs, updates, stops while the DLL is in use, removes only its own files).
+
+The side panel needs Microsoft's compiler, so it is built on Windows: `pwsh src/dock/panel/build-panel.ps1` (Visual Studio 2022 with toolset 14.44, CMake; it downloads the Qt that OBS is built with and checks its SHA-256). It runs the panel's tests and writes `dist/panel/ntj-obs-vertical-panel.dll`. Without this file `./build.sh windows` stops; `NTJ_WITHOUT_PANEL=1 ./build.sh windows` makes an installer without the panel.
 
 Result in `dist/` (not in git):
 
@@ -735,11 +813,12 @@ dist/linux/ntj-obs-vertical/bin/64bit/ntj-obs-vertical.so
 dist/ntj-obs-vertical-<version>-windows-x64-installer.exe
 dist/ntj-obs-vertical-windows-x64.zip
 dist/windows/ntj-obs-vertical/ntj-obs-vertical.dll
+dist/windows/ntj-obs-vertical/ntj-obs-vertical-panel.dll
 ```
 
 ### Build on GitHub
 
-Actions, "release", "Run workflow" (command line: `gh workflow run release.yml --ref <branch or tag>`). The workflow is manual only and has no automatic trigger. It runs the Linux tests and the Windows build and keeps the installer, the zip and the SHA-256 file as an artifact named `ntj-obs-vertical-<version>-<commit>`. GitHub deletes the artifact after 1 day. When a test fails, nothing is uploaded.
+Actions, "release", "Run workflow" (command line: `gh workflow run release.yml --ref <branch or tag>`). The workflow is manual only and has no automatic trigger. It builds and tests the side panel on Windows, runs the Linux tests and the Windows build, and keeps the installer, the zip and the SHA-256 file as an artifact named `ntj-obs-vertical-<version>-<commit>`. When a test of the Linux or Windows build fails, these files are not uploaded. A last job on Windows starts the real OBS 33.0.3 with the built zip three times (and once without the plugin, to compare what OBS itself reports as not freed) and keeps pictures of the panel and OBS's logs as the artifact `obs-proof` (`src/dock/try/try-in-obs.ps1`). GitHub deletes the artifacts after 1 day.
 
 Started on a tag `vX.Y.Z` that equals the version in `CMakeLists.txt`, it also creates a draft release with the same files. A draft stays invisible until a maintainer publishes it.
 

@@ -2619,6 +2619,29 @@ std::string session_dest_text(int index)
 	return dest_state_text(g_dest[index]);
 }
 
+bool session_panel_state(ntj_panel_state &out)
+{
+	// never g_ctl: a start holds it while it opens encoders
+	PanelFacts f;
+	{
+		std::unique_lock<std::mutex> lk(g_st, std::try_to_lock);
+		if (!lk.owns_lock())
+			return false;
+		f.session = g_info;
+		for (int i = 0; i < kMaxDestinations; i++)
+			f.dest[i] = g_dest[i];
+		f.stills = g_stills_text;
+	}
+	if (!picture_try_labels(f.label, f.secrets))
+		return false;
+	// as session_stills_text: what the running session found, else the check of the chosen files
+	if ((f.session.mode != Mode::Running || f.stills.empty()) && !picture_try_stills_check(f.stills))
+		return false;
+	f.save_failed = picture_save_failed();
+	out = panel_state(f);
+	return true;
+}
+
 std::string session_stills_text()
 {
 	std::string text;
@@ -2729,6 +2752,14 @@ extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_shed(in
 	std::lock_guard<std::mutex> c(ntjv::g_ctl);
 	if (ntjv::g_session)
 		ntjv::g_session->shed = on != 0;
+}
+extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_lock(int which, int on)
+{
+	std::mutex &mx = which == 0 ? ntjv::g_ctl : ntjv::g_st;
+	if (on)
+		mx.lock();
+	else
+		mx.unlock();
 }
 extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_load(int state)
 {

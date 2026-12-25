@@ -6,7 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "dock/panel_text.hpp"
+
 namespace ntjv {
+
+static_assert(kMaxDestinations == NTJ_PANEL_ROWS, "one row of the side panel for each destination");
 
 SceneMatrix scene_matrix(int main_w, int main_h, int out_w, int out_h)
 {
@@ -376,6 +380,28 @@ std::string redact(std::string text, const std::vector<std::string> &secrets)
 	return text;
 }
 
+void add_secrets(std::vector<std::string> &secrets, const std::string &server, const std::string &key)
+{
+	if (!key.empty())
+		secrets.push_back(key);
+	if (server.empty())
+		return;
+	secrets.push_back(server); // before the host name, which is a part of it
+	const size_t scheme = server.find("://");
+	std::string host = scheme == std::string::npos ? server : server.substr(scheme + 3);
+	host = host.substr(0, host.find_first_of("/?#"));
+	const size_t at = host.rfind('@');
+	if (at != std::string::npos)
+		host.erase(0, at + 1);
+	if (!host.empty() && host[0] == '[') // IPv6
+		host = host.substr(1, host.find(']') == std::string::npos ? std::string::npos : host.find(']') - 1);
+	else
+		host = host.substr(0, host.find(':'));
+	// a name without a dot is an ordinary word ("live"), and taking it out everywhere would spoil the texts
+	if (host.find_first_of(".:") != std::string::npos)
+		secrets.push_back(host);
+}
+
 std::string dest_state_text(const DestInfo &d)
 {
 	switch (d.state) {
@@ -425,6 +451,145 @@ std::string session_text(const SessionInfo &s)
 	else
 		t += "own canvas ([V] scene)";
 	return with_notice(t);
+}
+
+ntj_panel_state panel_state(const PanelFacts &f)
+{
+	using ntj::dock::put;
+	const SessionInfo &s = f.session;
+	const bool running = s.mode == Mode::Running;
+	auto shown = [&](const std::string &text) { return ntj::dock::hide_private(redact(text, f.secrets)); };
+
+	ntj_panel_state out = {};
+	out.size = sizeof(out);
+	out.can_start = s.mode == Mode::Idle;
+	out.can_stop = running || s.mode == Mode::Starting;
+
+	int live = 0, connecting = 0, waiting = 0, reconnecting = 0, warn = 0, bad = 0;
+	for (int i = 0; i < kMaxDestinations; i++) {
+		const DestLabel &label = f.label[i];
+		const DestInfo &d = f.dest[i];
+		if (!label.enabled && (s.mode == Mode::Idle || d.state == DestState::Off))
+			continue;
+		ntj_panel_row &row = out.rows[out.row_count++];
+		std::string name = label.name;
+		if (name.empty())
+			name = label.type == DestType::YouTube     ? "YouTube"
+			       : label.type == DestType::Instagram ? "Instagram"
+								   : "Destination " + std::to_string(i + 1);
+		const char *state = "";
+		std::string detail = label.vertical ? "Vertical picture" : "Normal picture";
+		row.level = NTJ_NEUTRAL;
+		switch (d.state) {
+		case DestState::Off:
+			state = s.mode == Mode::Idle ? "Ready" : "Off";
+			break;
+		case DestState::Waiting:
+			state = "Waits for OBS's stream";
+			row.level = NTJ_BUSY;
+			waiting++;
+			break;
+		case DestState::Connecting:
+			state = "Connecting";
+			row.level = NTJ_BUSY;
+			connecting++;
+			break;
+		case DestState::Live:
+			state = "Live";
+			row.level = NTJ_GOOD;
+			live++;
+			break;
+		case DestState::Reconnecting:
+			state = "Reconnecting";
+			row.level = NTJ_WARN;
+			reconnecting++;
+			detail = "Connection lost, trying again";
+			if (d.attempt > 0)
+				detail += " (try " + std::to_string(d.attempt) + ")";
+			break;
+		case DestState::Retrying:
+			state = "Trying again";
+			row.level = NTJ_WARN;
+			warn++;
+			detail = d.error.empty() ? "Could not connect" : d.error;
+			break;
+		case DestState::Failed:
+			state = "Failed";
+			row.level = NTJ_BAD;
+			bad++;
+			detail = d.error;
+			break;
+		case DestState::Stopping:
+			state = "Stopping";
+			row.level = NTJ_BUSY;
+			break;
+		case DestState::Stopped:
+			state = "Stopped";
+			if (!d.error.empty()) { // it did not end because the operator wanted it
+				row.level = NTJ_WARN;
+				warn++;
+				detail = d.error;
+			}
+			break;
+		}
+		put(row.name, shown(name));
+		put(row.state, state);
+		put(row.detail, shown(detail));
+	}
+
+	std::string headline = "Not sending", summary, warning;
+	int level = NTJ_NEUTRAL;
+	switch (s.mode) {
+	case Mode::Idle:
+		warning = s.error;
+		if (!warning.empty())
+			level = NTJ_BAD;
+		break;
+	case Mode::Starting:
+		headline = "Starting";
+		level = NTJ_BUSY;
+		break;
+	case Mode::Stopping:
+		headline = "Stopping";
+		level = NTJ_BUSY;
+		warning = s.stop_note;
+		break;
+	case Mode::Running: {
+		warning = s.notice;
+		const bool trouble = reconnecting || warn || bad || !s.notice.empty();
+		if (!out.row_count || bad == (int)out.row_count) {
+			level = out.row_count ? NTJ_BAD : NTJ_WARN;
+		} else if (live) { // "LIVE" only when somebody gets a picture
+			headline = "LIVE";
+			level = trouble ? NTJ_WARN : NTJ_GOOD;
+		} else if (trouble) {
+			headline = reconnecting ? "Reconnecting" : "Not live";
+			level = NTJ_WARN;
+		} else {
+			headline = !connecting && waiting ? "Waiting" : "Connecting";
+			level = NTJ_BUSY;
+		}
+		if (s.vertical) {
+			char buf[64];
+			std::snprintf(buf, sizeof(buf), "%dx%d, %.4g fps, ", s.size.w, s.size.h, s.fps);
+			summary = buf + s.encoder;
+		} else {
+			summary = "Only destinations of the normal picture";
+		}
+		break;
+	}
+	}
+	if (f.save_failed) {
+		warning = "The settings cannot be saved (is the disk full?)" + (warning.empty() ? warning : ". " + warning);
+		if (level != NTJ_BAD)
+			level = NTJ_WARN;
+	}
+	out.level = level;
+	put(out.headline, headline);
+	put(out.summary, shown(summary));
+	put(out.warning, shown(warning));
+	put(out.note, shown(f.stills.empty() ? "Stills: nothing to report" : "Stills: " + f.stills));
+	return out;
 }
 
 void RateWatch::reset()

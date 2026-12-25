@@ -248,10 +248,18 @@ DEALINGS IN THE SOFTWARE.
  */
 ```
 
+## Qt (used by the side panel, not included)
+
+The side panel, `ntj-obs-vertical-panel.dll`, uses the Qt 6 libraries of the user's own OBS Studio. It is built against Qt 6.11.1, from the package that OBS itself is built with (checked against a pinned SHA-256). Qt is under the LGPL version 3 or the GPL, <https://www.qt.io/licensing/>. No Qt library is in this repository or in the installer; the panel DLL contains only the inline code of the Qt headers that it uses.
+
+## Microsoft C++ runtime (used by the side panel, not included)
+
+The side panel is built with Microsoft's compiler and links its C and C++ runtime dynamically. The runtime is not in the installer; a PC with OBS Studio has it.
+
 ## NSIS (the Windows installer)
 
 The installer is made with NSIS, <https://nsis.sourceforge.io/>, and contains its start program and its window pages. NSIS is under the zlib/libpng licence. Its LZMA compression module is under the Common Public License version 1.0, with an exception that allows it inside installers under any licence.
 
 ## Programs used only for tests
 
-The tests run in Docker containers with packages from Ubuntu (OBS Studio, FFmpeg, x264, Xvfb, Wine). None of them is in this repository or in the installer.
+The tests run in Docker containers with packages from Ubuntu (OBS Studio, FFmpeg, x264, Xvfb, Wine, Qt 6, DejaVu fonts). None of them is in this repository or in the installer.

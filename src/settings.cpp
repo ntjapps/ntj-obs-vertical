@@ -758,6 +758,36 @@ std::string picture_stills_check()
 	return g_still_check;
 }
 
+bool picture_try_labels(DestLabel (&labels)[kMaxDestinations], std::vector<std::string> &secrets)
+{
+	std::unique_lock<std::mutex> lk(g_cfg_mx, std::try_to_lock);
+	if (!lk.owns_lock())
+		return false;
+	for (int i = 0; i < kMaxDestinations; i++) {
+		const DestConfig &d = g_cfg.dests[i];
+		labels[i].enabled = d.enabled;
+		labels[i].vertical = d.vertical;
+		labels[i].type = d.type;
+		labels[i].name = d.name;
+		add_secrets(secrets, d.server, d.key);
+	}
+	return true;
+}
+
+bool picture_try_stills_check(std::string &text)
+{
+	std::unique_lock<std::mutex> lk(g_check_mx, std::try_to_lock);
+	if (!lk.owns_lock())
+		return false;
+	text = g_still_check;
+	return true;
+}
+
+bool picture_save_failed()
+{
+	return g_pic && g_pic->save_failed;
+}
+
 void picture_refresh_stills_check()
 {
 	if (!g_pic)
@@ -950,3 +980,15 @@ void picture_open_settings()
 }
 
 } // namespace ntjv
+
+#ifndef _WIN32
+// Only for the tests: holds (on) or lets go of a lock of the settings, to show that the side panel does not wait for it.
+extern "C" __attribute__((visibility("default"))) void ntj_vertical_test_lock_settings(int which, int on)
+{
+	std::mutex &mx = which == 0 ? ntjv::g_cfg_mx : ntjv::g_check_mx;
+	if (on)
+		mx.lock();
+	else
+		mx.unlock();
+}
+#endif

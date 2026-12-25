@@ -1,0 +1,9 @@
+{
+  "dest1_enabled": true,
+  "dest1_type": "other",
+  "dest1_name": "Test stream",
+  "dest1_server": "rtmp://127.0.0.1:9/live",
+  "dest1_key": "panelkey-not-real-0001",
+  "size": "720x1280",
+  "follow_obs": false
+}

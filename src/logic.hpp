@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "dock/ntj_panel_api.h"
+
 namespace ntjv {
 
 constexpr int kMaxDestinations = 8;
@@ -113,6 +115,27 @@ struct SessionInfo {
 	std::string stop_note; // shown while it stops: why that takes long, and what waits for it
 };
 std::string session_text(const SessionInfo &s);
+
+// What is never shown of one destination: the key, the server address and its host name.
+void add_secrets(std::vector<std::string> &secrets, const std::string &server, const std::string &key);
+
+// What the side panel needs to know of one destination from the settings. No server and no key.
+struct DestLabel {
+	bool enabled = false;
+	bool vertical = true;
+	DestType type = DestType::Other;
+	std::string name;
+};
+struct PanelFacts {
+	SessionInfo session;
+	DestInfo dest[kMaxDestinations];
+	DestLabel label[kMaxDestinations];
+	std::string stills;       // "" when there is nothing to report
+	bool save_failed = false; // the settings cannot be written
+	std::vector<std::string> secrets; // keys, server addresses and host names: taken out of every text
+};
+// What the side panel shows.
+ntj_panel_state panel_state(const PanelFacts &facts);
 
 // Watches OBS's own stream for the bit rate that OBS's dynamic bit rate lowers (it then drops no frames). Fed once
 // per second with the bytes sent so far. A rate under 70 % of the highest one seen over 5 s counts as low.

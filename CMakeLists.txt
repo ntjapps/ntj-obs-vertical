@@ -42,7 +42,7 @@ if(WIN32)
   target_link_libraries(doctor_core PUBLIC advapi32)
 endif()
 
-add_library(ntj_vertical_core STATIC src/logic.cpp src/layout.cpp src/doctor_section.cpp)
+add_library(ntj_vertical_core STATIC src/logic.cpp src/layout.cpp src/doctor_section.cpp src/dock/panel_text.cpp)
 target_include_directories(ntj_vertical_core PUBLIC src)
 target_compile_options(ntj_vertical_core PRIVATE -Wall -Wextra)
 target_link_libraries(ntj_vertical_core PUBLIC Threads::Threads doctor_core)
@@ -56,6 +56,10 @@ if(NTJ_BUILD_TESTS)
   target_compile_options(unit_tests PRIVATE -Wall -Wextra)
   target_link_libraries(unit_tests PRIVATE ntj_vertical_core)
   add_test(NAME unit_tests COMMAND unit_tests)
+  add_executable(panel_text_test src/dock/tests/panel_text_test.cpp)
+  target_compile_options(panel_text_test PRIVATE -Wall -Wextra)
+  target_link_libraries(panel_text_test PRIVATE ntj_vertical_core)
+  add_test(NAME panel_text_test COMMAND panel_text_test)
   add_executable(doctor_unit_tests tests/doctor_unit_tests.cpp)
   target_compile_options(doctor_unit_tests PRIVATE -Wall -Wextra)
   target_link_libraries(doctor_unit_tests PRIVATE ntj_vertical_core)
@@ -103,7 +107,8 @@ if(NTJ_BUILD_PLUGIN)
     src/settings.cpp
     src/session.cpp
     src/compose.cpp
-    src/doctor_provider.cpp)
+    src/doctor_provider.cpp
+    src/dock/dock_host.cpp)
   set_target_properties(ntj-obs-vertical PROPERTIES PREFIX "")
   target_include_directories(ntj-obs-vertical PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_compile_options(ntj-obs-vertical PRIVATE -Wall -Wextra)
@@ -145,6 +150,11 @@ if(NTJ_BUILD_HEADLESS_TEST)
   add_library(obs_bench STATIC tests/obs_bench.cpp)
   target_include_directories(obs_bench PUBLIC tests)
   target_link_libraries(obs_bench PUBLIC obs_core ${X11_LIBRARY} Threads::Threads)
+
+  # the panel DLL without Qt, to try how the plugin loads it, calls it and lets it go
+  add_library(stub_panel MODULE src/dock/tests/stub_panel.cpp)
+  set_target_properties(stub_panel PROPERTIES PREFIX "")
+  target_compile_options(stub_panel PRIVATE -Wall -Wextra -fvisibility=hidden)
 
   add_executable(headless_test tests/headless_test.cpp)
   target_compile_options(headless_test PRIVATE -Wall -Wextra)

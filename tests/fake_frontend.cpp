@@ -28,6 +28,15 @@ std::string g_opened_properties;
 obs_source_t *g_opened_source = nullptr;
 int g_opened_count = 0;
 void (*g_reset_video)(void) = nullptr;
+struct Dock {
+	std::string id, title;
+	void *widget;
+};
+std::vector<Dock> g_docks;
+std::string g_used_dock_id; // a dock that somebody else made
+bool g_exited = false;      // OBS has sent EXIT: its frontend answers no call any more
+int g_dock_errors = 0;
+void (*g_dock_log)(const char *) = nullptr;
 
 bool collect_scenes(void *param, obs_source_t *scene)
 {
@@ -130,6 +139,46 @@ void obs_frontend_open_source_properties(obs_source_t *source)
 		g_opened_source = obs_source_get_ref(source);
 }
 
+bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *widget)
+{
+	void (*log)(const char *);
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		if (g_exited)
+			g_dock_errors++;
+		if (g_exited || g_used_dock_id == id)
+			return false;
+		for (const Dock &d : g_docks) {
+			if (d.id == id)
+				return false;
+		}
+		g_docks.push_back({id, title, widget});
+		log = g_dock_log;
+	}
+	if (log)
+		log("add_dock");
+	return true;
+}
+void obs_frontend_remove_dock(const char *id)
+{
+	void (*log)(const char *);
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		if (g_exited)
+			g_dock_errors++;
+		size_t i = 0;
+		while (i < g_docks.size() && g_docks[i].id != id)
+			i++;
+		if (i == g_docks.size())
+			g_dock_errors++;
+		else
+			g_docks.erase(g_docks.begin() + (long)i);
+		log = g_dock_log;
+	}
+	if (log)
+		log("remove_dock");
+}
+
 void obs_frontend_reset_video(void)
 {
 	void (*fn)(void);
@@ -159,6 +208,42 @@ void fake_frontend_fire(int event)
 	}
 	for (auto &c : cbs)
 		c.first((obs_frontend_event)event, c.second);
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		std::lock_guard<std::mutex> lk(g_mx);
+		g_exited = true;
+	}
+}
+
+// ---- the docks
+void fake_frontend_set_dock_log(void (*fn)(const char *))
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_dock_log = fn;
+}
+void fake_frontend_use_dock_id(const char *id)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_used_dock_id = id;
+}
+int fake_frontend_dock_count(void)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	return (int)g_docks.size();
+}
+// "id|title" of a dock; returns its widget
+void *fake_frontend_dock(int index, char *text, int size)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (index < 0 || index >= (int)g_docks.size())
+		return nullptr;
+	const Dock &d = g_docks[(size_t)index];
+	std::snprintf(text, (size_t)size, "%s|%s", d.id.c_str(), d.title.c_str());
+	return d.widget;
+}
+int fake_frontend_dock_errors(void)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	return g_dock_errors;
 }
 void fake_frontend_menu(int index)
 {
