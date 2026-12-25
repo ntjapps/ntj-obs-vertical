@@ -21,7 +21,6 @@ extern "C" void os_set_thread_name(const char *name);
 #include <thread>
 
 #include "doctor_section.hpp"
-#include "platform/activity.hpp"
 #include "platform/threads.hpp"
 #include "plugin.hpp"
 
@@ -1592,7 +1591,6 @@ void Session::control_loop()
 	os_inhibit_t *inh = os_inhibit_sleep_create("NTJ Vertical is sending");
 	if (inh)
 		os_inhibit_sleep_set_active(inh, true);
-	const ntj::platform::Activity exact_timers("NTJ Vertical is sending");
 	for (;;) {
 		{
 			std::unique_lock<std::mutex> lk(ctl_mx);
