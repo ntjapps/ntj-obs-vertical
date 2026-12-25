@@ -38,6 +38,7 @@ if [ -f /src/src/dock/panel/CMakeLists.txt ]; then
 fi
 
 apt-get update -qq
+apt-get install -y -qq curl >/tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }
 if [ "$obs" = project ]; then
   obs_version=$(sed -n 's/^OBS_VERSION=//p' /src/docker/build-windows.sh)
   file=/cache/obs-linux/obs-studio.deb

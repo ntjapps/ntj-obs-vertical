@@ -634,11 +634,16 @@ obs_properties_t *pic_properties(void *data)
 
 	obs_properties_t *adv = obs_properties_create();
 	add_list(adv, "encoder", "Encoder",
+#ifdef __APPLE__
+		 // OBS for macOS has none of the other three. Apple's own encoder is not used yet: nobody has tried it here.
+		 {{"Automatic (x264)", "auto"}, {"Software (x264)", "x264"}});
+#else
 		 {{"Automatic (a hardware encoder when there is one)", "auto"},
 		  {"Software (x264)", "x264"},
 		  {"NVIDIA NVENC (only with [V] scenes)", "nvenc"},
 		  {"AMD AMF", "amf"},
 		  {"Intel Quick Sync", "qsv"}});
+#endif
 	add_list(adv, "preset", "x264 preset", {{"superfast", "superfast"}, {"ultrafast", "ultrafast"}, {"veryfast", "veryfast"}});
 	obs_properties_add_int(adv, "threads", "x264 threads (1: it runs below normal priority; more threads run at normal priority)", 1, 8, 1);
 	obs_properties_add_bool(adv, "use_vscenes",
